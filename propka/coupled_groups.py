@@ -7,7 +7,6 @@ Describe and analyze energetic coupling between groups.
 import logging
 import itertools
 from typing import Optional
-import propka.lib
 from propka.group import Group
 from propka.output import make_interaction_map
 from propka.parameters import Parameters
@@ -247,14 +246,16 @@ class NonCovalentlyCoupledGroups:
                 self.make_data_to_string(data, interaction[0], interaction[1])
                 + '\n\n')
         _LOGGER.info(coup_info)
-        # make list of possible combinations of swap to try out
-        combinations = propka.lib.generate_combinations(interactions)
-        # Make possible swap combinations
-        swap_info = ''
-        swap_info += self.print_determinants_section(system, 'Original')
-        for combination in combinations:
-            # Tell the user what is swap in this combination
-            swap_info += 'Swapping the following interactions:\n'
+        # Each swap affects the next one. Keep the include-first order of
+        # generate_combinations without storing all subsets of the pairs.
+        swap_info = self.print_determinants_section(system, 'Original')
+        for flags in itertools.product((True, False), repeat=len(interactions)):
+            combination = list(itertools.compress(interactions, flags))
+            if not combination:
+                break
+            # The log handler supplies the newline between sections.
+            _LOGGER.info(swap_info.removesuffix('\n'))
+            swap_info = 'Swapping the following interactions:\n'
             for interaction in combination:
                 swap_info += ' {0:s} {1:s}\n'.format(
                     interaction[0].label, interaction[1].label)
