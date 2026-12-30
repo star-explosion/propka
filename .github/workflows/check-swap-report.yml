@@ -1,0 +1,199 @@
+name: Compare streaming swap reports with the same PROPKA parent
+on:
+  push:
+    branches: ['verify/propka-swap-stream-7b42157']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'star-explosion/propka'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 17
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 76149b2ce0ae6cdf3a99dcabcbac884eee75685d
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check revisions and prepare dependencies
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 76149b2ce0ae6cdf3a99dcabcbac884eee75685d
+          test "$(git rev-parse HEAD^)" = 7b42157976b375cf7ab3790f3abfe1e2a92df3f7
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          python -VV
+          lscpu | grep 'Model name'
+          python -m pip install gemmi numpy pytest flake8 mypy types-setuptools
+          python -m pip list
+          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+      - name: Check types
+        if: matrix.python == '3.12'
+        run: mypy
+      - name: Parent and candidate regression suites
+        run: |
+          set -euo pipefail
+          python -m pytest -q tests
+          git worktree add --detach upstream HEAD^
+          (cd upstream && python -m pytest -q tests)
+          cp tests/test_coupled_groups.py upstream/tests/
+          cd upstream
+          set +e
+          python -m pytest -q tests/test_coupled_groups.py > regression.txt
+          rc=$?
+          set -e
+          cat regression.txt
+          test "$rc" = 1
+          grep -F 'assert 0 == 7' regression.txt
+      - name: Compare full reports, final group values and peak allocations on synthetic groups
+        if: always() && !cancelled() && matrix.python == '3.12'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 76149b2ce0ae6cdf3a99dcabcbac884eee75685d
+          test "$(git -C upstream rev-parse HEAD)" = 7b42157976b375cf7ab3790f3abfe1e2a92df3f7
+          python -u - <<'PY'
+          import filecmp
+          import gc
+          import importlib.util
+          import itertools
+          import logging
+          import os
+          from pathlib import Path
+          import resource
+          import statistics
+          import sys
+          import time
+          import tracemalloc
+          from types import SimpleNamespace
+          from propka import coupled_groups as new
+          from propka.lib import generate_combinations
+
+          spec = importlib.util.spec_from_file_location('previous_report', Path('upstream/propka/coupled_groups.py'))
+          old = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(old)
+          resource.setrlimit(resource.RLIMIT_AS,(1024**3,1024**3))
+          print('SOURCES',new.__file__,old.__file__,flush=True)
+          assert Path(new.__file__).resolve()==Path('propka/coupled_groups.py').resolve()
+          for m in range(11):
+              inputs=list(range(m))
+              ref=generate_combinations(iter(inputs))
+              actual=[list(itertools.compress(inputs,flags)) for flags in itertools.product((True,False),repeat=m) if any(flags)]
+              assert ref==actual and len(ref)==(1<<m)-1
+          print('ORDER matched nonempty subsets of 0-10 pairs',flush=True)
+
+          def measure(module,n,stream,trace):
+              # Exercise the real formatter with synthetic labels. Swap state feeds the next report.
+              reporter=module.NonCovalentlyCoupledGroups()
+              reporter.is_coupled_protonation_state_probability=lambda *a,**kw:{}
+              reporter.make_data_to_string=lambda data,a,b:a.label+' '+b.label
+              swaps=0
+              groups=[SimpleNamespace(label='G%02d'%i,value=i) for i in range(n)]
+              for g in groups:
+                  g.get_determinant_string=lambda g=g:'value %02d'%g.value
+              def swap(a,b):
+                  nonlocal swaps
+                  a[0].value,b[0].value=b[0].value,a[0].value
+                  swaps+=1
+              reporter.swap_interactions=swap
+              con=SimpleNamespace(calculate_folding_energy=None)
+              log=module._LOGGER
+              log.setLevel(logging.INFO)
+              log.propagate=False
+              handler=logging.StreamHandler(stream)
+              log.addHandler(handler)
+              gc.collect()
+              if trace:tracemalloc.start()
+              start=time.perf_counter()
+              reporter.print_system(con,groups)
+              dt=time.perf_counter()-start
+              peak=tracemalloc.get_traced_memory()[1] if trace else None
+              if trace:tracemalloc.stop()
+              log.removeHandler(handler)
+              handler.close()
+              pairs=n*(n-1)//2
+              assert swaps==(pairs*2**(pairs-1) if pairs else 0)
+              return [g.value for g in groups],swaps,peak,dt
+
+          for n in range(7):
+              outputs=[]
+              for idx,module in enumerate([old,new]):
+                  with open('report%d'%idx,'w') as f:
+                      outputs.append(measure(module,n,f,False))
+              assert outputs[0][:2]==outputs[1][:2]
+              assert filecmp.cmp('report0','report1',shallow=False)
+              print('BYTE_MATCH',n,'groups',outputs[0][1],'swaps',os.stat('report0').st_size,'bytes',outputs[0][0],flush=True)
+
+          with open(os.devnull,'w') as sink:
+              for n in [4,5,6]:
+                  peaks=[measure(mod,n,sink,True)[2] for mod in (old,new)]
+                  print('PEAK groups',n,'bytes old/new',peaks,flush=True)
+                  if n==6:assert peaks[0] > 20*peaks[1]
+              for n in [4,5,6]:
+                  samples=[[],[]]
+                  for i in range(-2,6):
+                      for k in ([0,1] if i%2==0 else [1,0]):
+                          dt=measure([old,new][k],n,sink,False)[3]
+                          if i>=0:samples[k].append(dt)
+                  print('TIME',n,'seconds',samples,'medians',list(map(statistics.median,samples)),'paired change %',statistics.median(100*(b/a-1)for a,b in zip(*samples)),flush=True)
+          PY
+      - name: Compare CLI stdout, stderr and pka files on bundled structures
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 76149b2ce0ae6cdf3a99dcabcbac884eee75685d
+          test "$(git -C upstream rev-parse HEAD)" = 7b42157976b375cf7ab3790f3abfe1e2a92df3f7
+          python -u - <<'PY'
+          import os, sys, subprocess, difflib, resource
+          from pathlib import Path
+          resource.setrlimit(resource.RLIMIT_AS,(1024**3,1024**3))
+          resource.setrlimit(resource.RLIMIT_FSIZE,(128*1024**2,128*1024**2))
+          root=Path.cwd()
+          cases=['1FTJ-Chain-A','1HPX','3SGB','4DFR','conf-alt-AB','conf-model-mutant']
+          controlled=r'''
+          import sys
+          from propka.conformation_container import ConformationContainer
+          from propka.run import main
+          original=ConformationContainer.get_coupled_systems
+          def stable(self,*args,**kwargs):
+              systems=[sorted(group,key=lambda g:g.label) for group in original(self,*args,**kwargs)]
+              yield from sorted(systems,key=lambda row:[g.label for g in row])
+          ConformationContainer.get_coupled_systems=stable
+          main()
+          '''
+          for case in cases:
+              for mode in ('default','details','fixed order'):
+                  runs=[]
+                  for index,source in enumerate([root/'upstream',root]):
+                      out=root/('report-run-%d'%index)/case/mode
+                      out.mkdir(parents=True)
+                      args=['-c',controlled] if mode=='fixed order' else ['-m','propka']
+                      if mode!='default':args+=['-d']
+                      args.append(str(root/'tests/pdb'/(case+'.pdb')))
+                      with (out/'log').open('wb') as stdout:
+                          cp=subprocess.run([sys.executable,*args],cwd=out,env={**os.environ,'PYTHONPATH':str(source),'PYTHONHASHSEED':'0'},stdout=stdout,stderr=subprocess.PIPE,timeout=40)
+                      cp.stdout=(out/'log').read_bytes()
+                      if cp.returncode:
+                          print('FAIL',case,mode,cp.returncode,cp.stderr[-460:],flush=True)
+                          sys.exit(1)
+                      files={f.name:f.read_bytes() for f in out.glob('*.pka')}
+                      assert len(files)==1
+                      runs.append([files,cp.stdout,cp.stderr])
+                  equal=[a==b for a,b in zip(*runs)]
+                  nums=[r[1].count(b'Swapping the following interactions:') for r in runs]
+                  print('CLI',case,mode,'pka/out/err',equal,'swap sections',nums,'bytes',[len(r[1])for r in runs],flush=True)
+                  if not all(equal):
+                      for ix in range(3):
+                          if not equal[ix]:
+                              print('DIFF',ix,[q[:170]for q in difflib.unified_diff(*(str(x[ix]).split('\\n')for x in runs),n=0)][:6])
+                  if mode!='details':assert all(equal)
+                  assert nums[0]==nums[1] and (mode!='default' or nums[0]==0)
+          PY
+          git diff --exit-code HEAD -- propka tests/test_coupled_groups.py
