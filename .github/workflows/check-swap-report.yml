@@ -1,0 +1,268 @@
+name: Replay PROPKA determinant transfers on AF-O43463 v6
+on:
+  push:
+    branches: ['verify/propka-final-state-e131a72']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'star-explosion/propka'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: e131a72ca6d308bbb7a29fe6550b28505e9a2996
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Verify candidate and upstream revisions
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = e131a72ca6d308bbb7a29fe6550b28505e9a2996
+          test "$(git rev-parse HEAD^)" = f4ca6749e2ed384abb0eac309dc95425f3f69e50
+          test "$(git rev-parse HEAD^^)" = 7b42157976b375cf7ab3790f3abfe1e2a92df3f7
+          git diff --check HEAD^^ HEAD
+          git diff --stat HEAD^^ HEAD
+          git worktree add --detach upstream HEAD^^
+          python -m pip install gemmi==0.7.5 numpy==2.6.0
+      - name: Replay include-first subsets and track determinant identities
+        run: |
+          set -euo pipefail
+          cat > replay.cc <<'CPP'
+          #include <algorithm>
+          #include <cassert>
+          #include <iostream>
+          #include <vector>
+          using namespace std;
+
+          // A bucket holds the ordered determinant IDs for one (term, owner).
+          struct Bucket {
+              vector<int> ids;
+              int count[8] = {};
+          };
+          int n, m, a[28], b[28], chosen[28];
+          Bucket terms[2][8];
+          vector<int> label, left_moved, right_moved;
+          long long subsets, visits, moved, hits[28];
+
+          void take(Bucket &src, int target, vector<int> &out) {
+              out.clear();
+              if (!src.count[target]) return;
+              size_t keep = 0;
+              for (int id : src.ids) {
+                  if (label[id] == target) out.push_back(id);
+                  else src.ids[keep++] = id;
+              }
+              assert(out.size() == size_t(src.count[target]));
+              src.ids.resize(keep);
+              src.count[target] = 0;
+          }
+          void append(Bucket &dst, int origin, const vector<int> &items) {
+              for (int id : items) {
+                  label[id] = origin;
+                  dst.ids.push_back(id);
+                  ++dst.count[origin];
+                  ++moved;
+              }
+          }
+          void visit(int k, int len) {
+              if (k < m) {
+                  chosen[len] = k;
+                  visit(k+1, len+1);
+                  visit(k+1, len);
+                  return;
+              }
+              if (len == 0) return;
+              ++subsets;
+              if (m <= 10) {
+                  for (int p=0;p<len;p++) cout << chosen[p] << " ";
+                  cout << "\n";
+              }
+              for (int p=0;p<len;p++) {
+                  int q=chosen[p], i=a[q], j=b[q];
+                  ++visits;
+                  ++hits[q];
+                  for (auto &term : terms) {
+                      auto &x=term[i], &y=term[j];
+                      if (!x.count[j] && !y.count[i]) continue;
+                      take(x, j, left_moved);
+                      take(y, i, right_moved);
+                      append(y, i, left_moved);
+                      append(x, j, right_moved);
+                  }
+              }
+          }
+          int main() {
+              cin >> n >> m;
+              assert(n>=2 && n<=8 && m==n*(n-1)/2);
+              for(int k=0;k<m;k++) {
+                  cin>>a[k]>>b[k];
+                  assert(a[k]>=0 && a[k]<b[k] && b[k]<n);
+              }
+              for(auto &term:terms) for(int g=0;g<n;g++) {
+                  int size;
+                  cin>>size;
+                  assert(size>=0);
+                  auto &x=term[g];
+                  for(int j=0;j<size;j++) {
+                      int l;
+                      cin>>l;
+                      assert(l>=0);
+                      x.ids.push_back(label.size());
+                      label.push_back(l);
+                      if (l<n) ++x.count[l];
+                  }
+              }
+              assert(cin.good());
+              visit(0,0);
+              cout<<subsets<<" "<<visits<<" "<<moved<<"\n";
+              for(int i=0;i<m;i++) cout<<hits[i]<<" ";
+              cout<<"\n";
+              for(auto &term:terms) for(int g=0;g<n;g++) {
+                  auto &row=term[g].ids;
+                  cout<<row.size();
+                  for(int id:row) cout<<" "<<id<<" "<<label[id];
+                  cout<<"\n";
+              }
+          }
+          CPP
+          g++ -Wall -Wextra -O3 -std=c++17 replay.cc -o replay
+          cat > verify.py <<'PY'
+          import json, logging, sys, subprocess, resource
+          from pathlib import Path
+          from unittest.mock import patch
+          mode, base, pdb, exe = sys.argv[1:]
+          resource.setrlimit(resource.RLIMIT_AS, (512*1024**2,)*2)
+          sys.path.insert(0, base)
+          import propka.coupled_groups as cg
+          from propka import lib
+          from propka.run import main
+          assert Path(cg.__file__).resolve() == Path(base)/'propka/coupled_groups.py'
+          report = cg.NonCovalentlyCoupledGroups.print_system
+          generate = lib.generate_combinations
+          terms = ('coulomb', 'sidechain', 'backbone')
+          results = {}
+
+          def verify(self, con, groups):
+              assert not cg._LOGGER.isEnabledFor(logging.INFO)
+              groups = sorted(groups, key=lambda g:g.label)
+              labels = [g.label for g in groups]
+              n = len(groups)
+              assert n in (4,8) and len(set(labels))==n and n not in results
+              objects = [d for term in terms for g in groups for d in g.determinants[term]]
+              ordinal = {id(d):i for i,d in enumerate(objects)}
+              assert len(ordinal)==len(objects)
+              def state():
+                  rows = []
+                  for g in groups:
+                      ds = [[(ordinal[id(d)], d.label, float(d.value).hex(), d.group.label)
+                             for d in g.determinants[term]] for term in terms]
+                      rows.append((g.label, float(g.pka_value).hex(), ds))
+                  return rows
+              start = state()
+              expected = {}
+              def replay(pairs):
+                  m = len(pairs)
+                  assert m == n*(n-1)//2
+                  codes = list(labels)
+                  args = [n,m]
+                  for a,b in pairs:
+                      args.extend((labels.index(a.label), labels.index(b.label)))
+                  items = []
+                  for term in terms[:2]:
+                      for g in groups:
+                          row = g.determinants[term]
+                          args.append(len(row))
+                          for d in row:
+                              items.append(d)
+                              if d.label not in codes: codes.append(d.label)
+                              args.append(codes.index(d.label))
+                  out = subprocess.check_output([exe], text=True, timeout=450,
+                                                input=' '.join(map(str,args))+'\n')
+                  rows = iter(list(map(int,line.split())) for line in out.splitlines())
+                  if n == 4:
+                      trace = generate(list(range(m)))
+                      assert [next(rows) for _ in trace] == trace
+                  count, visits, moved = next(rows)
+                  assert count == 2**m-1 and visits == m*2**(m-1)
+                  assert next(rows) == [2**(m-1)]*m and moved>0
+                  print('REPLAY',n,'pairs',m,'subsets',count,'pair visits',visits,'determinant moves',moved)
+                  used = []
+                  for term in terms[:2]:
+                      for i,g in enumerate(groups):
+                          size,*line = next(rows)
+                          assert len(line)==2*size
+                          used.extend(line[::2])
+                          expected[term,i] = [(items[j], codes[l]) for j,l in zip(line[::2],line[1::2])]
+                  assert sorted(used)==list(range(len(items))) and not list(rows)
+                  if n == 4:
+                      return generate(pairs)
+                  # For 8 groups substitute the exhaustively replayed lists for the
+                  # original materialized subsets and unused report text. Intermediate
+                  # pKas do not control which determinants the next swap transfers.
+                  for (term,i), dest in expected.items():
+                      groups[i].determinants[term][:]=[d for d,_ in dest]
+                      for d,l in dest: d.label = l
+                  for g in groups: g.calculate_total_pka()
+                  return []
+
+              if mode == 'oracle':
+                  with patch.object(lib, 'generate_combinations', replay):
+                      report(self, con, groups)
+                  assert len(expected)==2*n
+                  for (term,i), dest in expected.items():
+                      assert [(id(d),d.label) for d in groups[i].determinants[term]] == [(id(d),l) for d,l in dest]
+                  if n==4: print('CONTROL: original Python subsets, order and transfers match native replay')
+              else:
+                  report(self, con, groups)
+              final = state()
+              for g in groups:
+                  value = g.model_pka + g.energy_volume + g.energy_local
+                  for field in ('sidechain','backbone','coulomb'):
+                      for d in g.determinants[field]:
+                          value += d.value
+                  assert float(g.pka_value).hex() == float(99.99 if g.atom.cysteine_bridge else value).hex()
+              results[n] = (start,final)
+              print('SYSTEM',mode,n,'determinants',len(objects),'pKa',[r[1] for r in final])
+
+          cg.NonCovalentlyCoupledGroups.print_system = verify
+          sys.argv=['propka',pdb,'-d']
+          main()
+          assert sorted(results)==[4,8]
+          Path('states.json').write_text(json.dumps(results,sort_keys=True))
+          PY
+          python - <<'PY'
+          from pathlib import Path
+          from urllib.request import urlopen
+          name='AF-O43463-F1-model_v6.pdb'
+          with urlopen('https://alphafold.ebi.ac.uk/files/'+name, timeout=30) as f:
+              buf=f.read(300000)
+              print('SOURCE',f.url,f.headers.get('Last-Modified'),len(buf),buf.count(b'\nATOM  '))
+          assert len(buf)==278882 and buf.count(b'\nATOM  ')==3362 and b'O43463'in buf
+          Path(name).write_bytes(buf)
+          PY
+          root="$PWD"
+          mkdir candidate oracle
+          for mode in candidate oracle; do
+            base="$root"
+            if [[ "$mode" == oracle ]]; then base="$root/upstream"; fi
+            (cd "$mode" && python -u "$root/verify.py" "$mode" "$base" "$root/AF-O43463-F1-model_v6.pdb" "$root/replay")
+          done
+          cmp candidate/states.json oracle/states.json
+          echo 'MATCH both initial and final states (ordered IDs, labels, targets, hex values and pKa)'
+          ls -l candidate oracle
+          test "$(find candidate -name '*.pka' | wc -l)" = 1
+          test "$(find oracle -name '*.pka' | wc -l)" = 1
+          for path in candidate/*.pka; do
+            test -s "$path"
+            cmp "$path" "oracle/$(basename "$path")"
+          done
+          echo 'MATCH candidate and replay-assisted upstream -d file with controlled group order'
