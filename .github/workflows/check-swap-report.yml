@@ -1,0 +1,389 @@
+name: Reproduce PROPKA issue 195 on the archived AlphaFold v4 file
+on:
+  push:
+    branches: ['verify/propka-issue195-v4-4751527']
+permissions:
+  contents: read
+jobs:
+  check-v4:
+    if: github.repository == 'star-explosion/propka'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 00ab6b7096325b5e2ec896410bcf829d97d1fee0
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check revisions and prepare dependencies
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 00ab6b7096325b5e2ec896410bcf829d97d1fee0
+          test "$(git rev-parse HEAD^)" = ade582712f882ddcb5692327e830562012d375a6
+          test "$(git rev-parse HEAD^^)" = 4751527b2d54a3ebe473dfd08d64fc27662d5be8
+          git diff --check HEAD^^ HEAD
+          git diff --stat HEAD^^ HEAD
+          python -VV
+          lscpu | grep 'Model name'
+          python -m pip install gemmi==0.7.5 numpy==2.6.0
+          python -m pip list
+          git worktree add --detach upstream HEAD^^
+      - name: Read only the named PDB member from the EBI v4 human proteome archive
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from urllib.request import urlopen
+          from time import monotonic
+          import tarfile, gzip, io
+          src='https://ftp.ebi.ac.uk/pub/databases/alphafold/v4/UP000005640_9606_HUMAN_v4.tar'
+          pdb='AF-O43463-F1-model_v4.pdb'
+          # No full archive on disk. Record the data offset so the exact member
+          # can be retrieved with a single HTTP Range request on repeat runs.
+          before=monotonic()
+          with urlopen(src,timeout=90) as remote:
+              print('SOURCE',remote.url,remote.status,remote.headers.get('Last-Modified'),remote.headers.get('Content-Length'))
+              assert remote.url==src and remote.status==200
+              with tarfile.open(fileobj=remote,mode='r|',bufsize=512*1024) as tf:
+                  for i, member in enumerate(tf):
+                      if i % 5000 == 0:
+                          print('SCANNED',i,member.offset,round(monotonic()-before,2))
+                      if PurePosixPath(member.name).name!=pdb+'.gz':
+                          continue
+                      assert member.isfile() and 0<member.size<3000000
+                      payload=tf.extractfile(member).read()
+                      assert len(payload)==member.size
+                      print('MEMBER',member.name,'bytes',member.size,'range',member.offset_data,member.offset_data+member.size-1)
+                      break
+                  else:
+                      raise RuntimeError('v4 human archive lacks the requested model')
+          with gzip.GzipFile(fileobj=io.BytesIO(payload)) as f:
+              raw=f.read(3000001)
+          assert len(raw)<3000000 and b'O43463' in raw and raw.count(b'\nATOM  ')>1000
+          Path(pdb).write_bytes(raw)
+          print('EXACT_INPUT',pdb,len(raw),'bytes',raw.count(b'\nATOM  '),'atom records')
+          PY
+      - name: Compare the unmodified main entry points with and without -d under a 256 MiB address space limit
+        env:
+          PYTHONHASHSEED: '0'
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          from pathlib import Path
+          import os,sys,subprocess,resource,json
+          root=Path.cwd()
+          limit=256
+          pdb=root/'AF-O43463-F1-model_v4.pdb'
+          child=r"""
+          import sys,resource,os,time,json,signal,traceback,logging
+          from pathlib import Path
+          base,path,mode,limit,seconds=sys.argv[1:]
+          limit=int(limit)*1024**2
+          resource.setrlimit(resource.RLIMIT_AS,(limit,limit))
+          resource.setrlimit(resource.RLIMIT_FSIZE,(24*1024**2,24*1024**2))
+          def alarm(sig, frame):
+              raise TimeoutError('wall clock bound')
+          signal.signal(signal.SIGALRM,alarm)
+          signal.alarm(int(seconds))
+          t=time.perf_counter()
+          from propka import coupled_groups as cg
+          from propka.run import main
+          assert Path(cg.__file__).resolve()==Path(base)/'propka/coupled_groups.py'
+          sizes=[]
+          if mode=='inventory':
+              def observe(self,con,system):
+                  assert len(set(g.label for g in system))==len(system)
+                  sizes.append(len(system))
+              cg.NonCovalentlyCoupledGroups.print_system=observe
+          sys.argv=['propka',path]+([] if mode=='normal'else['-d'])+(['--log-level','INFO'] if mode=='explicit' else [])
+          status='complete'
+          trace=[]
+          try:
+              main()
+          except (MemoryError,TimeoutError) as exc:
+              status=type(exc).__name__
+              trace=[(Path(f.filename).name,f.lineno,f.name) for f in traceback.extract_tb(exc.__traceback__)][-8:]
+          signal.alarm(0)
+          elapsed=time.perf_counter()-t
+          peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          Path('row.json').write_text(json.dumps(dict(status=status,path=trace,seconds=round(elapsed,3),peakKiB=peak,sizes=sorted(sizes),lib=logging.getLogger("propka.lib").getEffectiveLevel(),report=cg._LOGGER.getEffectiveLevel())))
+          """
+
+          def run(mode,sec):
+              rows=[]
+              for index,source in enumerate([root/'upstream',root]):
+                  out=root/(mode+str(index))
+                  out.mkdir()
+                  cmd=[sys.executable,'-c',child,str(source),str(pdb),mode,str(limit),str(sec)]
+                  env={**os.environ,'PYTHONPATH':str(source),'PYTHONHASHSEED':'0','OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'}
+                  with (out/'stdout').open('wb') as stdout, (out/'stderr').open('wb') as stderr:
+                      proc=subprocess.run(cmd,cwd=out,env=env,timeout=sec+12,stdout=stdout,stderr=stderr)
+                  if proc.returncode:
+                      print('ERROR',mode,index,proc.returncode,(out/'stderr').read_bytes()[-450:],flush=True)
+                      sys.exit(1)
+                  v=json.loads((out/'row.json').read_text())
+                  print('ROW',mode,index,json.dumps(v),flush=True)
+                  rows.append(v)
+              if mode=='normal':
+                  assert all(r['status']=='complete' for r in rows)
+                  for key in [pdb.stem+'.pka','stdout','stderr']:
+                      assert (root/'normal0'/key).read_bytes()==(root/'normal1'/key).read_bytes()
+                  print('BASELINE both normal CLI runs complete, output files and standard streams match',flush=True)
+              if mode=='inventory':
+                  assert all(r['status']=='complete' for r in rows) and rows[0]['sizes']==rows[1]['sizes']
+                  for n in sorted(set(rows[0]['sizes'])):
+                      pairs=n*(n-1)//2
+                      print('SYSTEM',n,'groups',rows[0]['sizes'].count(n),'systems',pairs,'pairs',((1<<pairs)-1 if pairs<64 else 'over 2^63'),'sections per system',flush=True)
+              return rows
+          run('normal',20)
+          inv=run('inventory',20)
+          sizes=inv[0]['sizes']
+          assert inv[0]['sizes']==[4,8]
+          for mode in ('details','explicit'):
+              old,new=run(mode,35)
+              for row in (old,new):
+                  assert row['lib']==20 and row['report']==30
+              assert old['status']=='MemoryError' and any(f[2]=='generate_combinations' for f in old['path'])
+              assert new['status']=='complete'
+              target=root/(mode+'1')/(pdb.stem+'_alt_state.pka')
+              assert target.stat().st_size>2000
+              print('EXACT_RESULT',mode,old['status'],new['status'],new['seconds'],new['peakKiB'],target.name,target.stat().st_size)
+          print('NO_COMPLETE_UNMODIFIED_UPSTREAM_DETAILS_FILE')
+          PY
+      - name: Replay original determinant transfers on the same v4 model with fixed group order
+        env:
+          PYTHONHASHSEED: "0"
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+          cat > replay.cc <<'CPP'
+          #include <algorithm>
+          #include <cassert>
+          #include <iostream>
+          #include <vector>
+          using namespace std;
+
+          // A bucket holds the ordered determinant IDs for one (term, owner).
+          struct Bucket {
+              vector<int> ids;
+              int count[8] = {};
+          };
+          int n, m, a[28], b[28], chosen[28];
+          Bucket terms[2][8];
+          vector<int> label, left_moved, right_moved;
+          long long subsets, visits, moved, hits[28];
+
+          void take(Bucket &src, int target, vector<int> &out) {
+              out.clear();
+              if (!src.count[target]) return;
+              size_t keep = 0;
+              for (int id : src.ids) {
+                  if (label[id] == target) out.push_back(id);
+                  else src.ids[keep++] = id;
+              }
+              assert(out.size() == size_t(src.count[target]));
+              src.ids.resize(keep);
+              src.count[target] = 0;
+          }
+          void append(Bucket &dst, int origin, const vector<int> &items) {
+              for (int id : items) {
+                  label[id] = origin;
+                  dst.ids.push_back(id);
+                  ++dst.count[origin];
+                  ++moved;
+              }
+          }
+          void visit(int k, int len) {
+              if (k < m) {
+                  chosen[len] = k;
+                  visit(k+1, len+1);
+                  visit(k+1, len);
+                  return;
+              }
+              if (len == 0) return;
+              ++subsets;
+              if (m <= 10) {
+                  for (int p=0;p<len;p++) cout << chosen[p] << " ";
+                  cout << "\n";
+              }
+              for (int p=0;p<len;p++) {
+                  int q=chosen[p], i=a[q], j=b[q];
+                  ++visits;
+                  ++hits[q];
+                  for (auto &term : terms) {
+                      auto &x=term[i], &y=term[j];
+                      if (!x.count[j] && !y.count[i]) continue;
+                      take(x, j, left_moved);
+                      take(y, i, right_moved);
+                      append(y, i, left_moved);
+                      append(x, j, right_moved);
+                  }
+              }
+          }
+          int main() {
+              cin >> n >> m;
+              assert(n>=2 && n<=8 && m==n*(n-1)/2);
+              for(int k=0;k<m;k++) {
+                  cin>>a[k]>>b[k];
+                  assert(a[k]>=0 && a[k]<b[k] && b[k]<n);
+              }
+              for(auto &term:terms) for(int g=0;g<n;g++) {
+                  int size;
+                  cin>>size;
+                  assert(size>=0);
+                  auto &x=term[g];
+                  for(int j=0;j<size;j++) {
+                      int l;
+                      cin>>l;
+                      assert(l>=0);
+                      x.ids.push_back(label.size());
+                      label.push_back(l);
+                      if (l<n) ++x.count[l];
+                  }
+              }
+              assert(cin.good());
+              visit(0,0);
+              cout<<subsets<<" "<<visits<<" "<<moved<<"\n";
+              for(int i=0;i<m;i++) cout<<hits[i]<<" ";
+              cout<<"\n";
+              for(auto &term:terms) for(int g=0;g<n;g++) {
+                  auto &row=term[g].ids;
+                  cout<<row.size();
+                  for(int id:row) cout<<" "<<id<<" "<<label[id];
+                  cout<<"\n";
+              }
+          }
+          CPP
+          g++ -Wall -Wextra -O3 -std=c++17 replay.cc -o replay
+          cat > verify.py <<'PY'
+          import json, logging, sys, subprocess, resource
+          from pathlib import Path
+          from unittest.mock import patch
+          mode, base, pdb, exe = sys.argv[1:]
+          resource.setrlimit(resource.RLIMIT_AS, (512*1024**2,)*2)
+          sys.path.insert(0, base)
+          import propka.coupled_groups as cg
+          from propka import lib
+          from propka.run import main
+          assert Path(cg.__file__).resolve() == Path(base)/'propka/coupled_groups.py'
+          report = cg.NonCovalentlyCoupledGroups.print_system
+          generate = lib.generate_combinations
+          terms = ('coulomb', 'sidechain', 'backbone')
+          results = {}
+
+          def verify(self, con, groups):
+              assert not cg._LOGGER.isEnabledFor(logging.INFO)
+              groups = sorted(groups, key=lambda g:g.label)
+              labels = [g.label for g in groups]
+              n = len(groups)
+              assert n in (4,8) and len(set(labels))==n and n not in results
+              objects = [d for term in terms for g in groups for d in g.determinants[term]]
+              ordinal = {id(d):i for i,d in enumerate(objects)}
+              assert len(ordinal)==len(objects)
+              def state():
+                  rows = []
+                  for g in groups:
+                      ds = [[(ordinal[id(d)], d.label, float(d.value).hex(), d.group.label)
+                             for d in g.determinants[term]] for term in terms]
+                      rows.append((g.label, float(g.pka_value).hex(), ds))
+                  return rows
+              start = state()
+              expected = {}
+              def replay(pairs):
+                  m = len(pairs)
+                  assert m == n*(n-1)//2
+                  codes = list(labels)
+                  args = [n,m]
+                  for a,b in pairs:
+                      args.extend((labels.index(a.label), labels.index(b.label)))
+                  items = []
+                  for term in terms[:2]:
+                      for g in groups:
+                          row = g.determinants[term]
+                          args.append(len(row))
+                          for d in row:
+                              items.append(d)
+                              if d.label not in codes: codes.append(d.label)
+                              args.append(codes.index(d.label))
+                  out = subprocess.check_output([exe], text=True, timeout=450,
+                                                input=' '.join(map(str,args))+'\n')
+                  rows = iter(list(map(int,line.split())) for line in out.splitlines())
+                  if n == 4:
+                      trace = generate(list(range(m)))
+                      assert [next(rows) for _ in trace] == trace
+                  count, visits, moved = next(rows)
+                  assert count == 2**m-1 and visits == m*2**(m-1)
+                  assert next(rows) == [2**(m-1)]*m and moved>0
+                  print('REPLAY',n,'pairs',m,'subsets',count,'pair visits',visits,'determinant moves',moved)
+                  used = []
+                  for term in terms[:2]:
+                      for i,g in enumerate(groups):
+                          size,*line = next(rows)
+                          assert len(line)==2*size
+                          used.extend(line[::2])
+                          expected[term,i] = [(items[j], codes[l]) for j,l in zip(line[::2],line[1::2])]
+                  assert sorted(used)==list(range(len(items))) and not list(rows)
+                  if n == 4:
+                      return generate(pairs)
+                  # For 8 groups substitute the exhaustively replayed lists for the
+                  # original materialized subsets and unused report text. Intermediate
+                  # pKas do not control which determinants the next swap transfers.
+                  for (term,i), dest in expected.items():
+                      groups[i].determinants[term][:]=[d for d,_ in dest]
+                      for d,l in dest: d.label = l
+                  for g in groups: g.calculate_total_pka()
+                  return []
+
+              if mode == 'oracle':
+                  with patch.object(lib, 'generate_combinations', replay):
+                      report(self, con, groups)
+                  assert len(expected)==2*n
+                  for (term,i), dest in expected.items():
+                      assert [(id(d),d.label) for d in groups[i].determinants[term]] == [(id(d),l) for d,l in dest]
+                  if n==4: print('CONTROL: original Python subsets, order and transfers match native replay')
+              else:
+                  report(self, con, groups)
+              final = state()
+              for g in groups:
+                  value = g.model_pka + g.energy_volume + g.energy_local
+                  for field in ('sidechain','backbone','coulomb'):
+                      for d in g.determinants[field]:
+                          value += d.value
+                  assert float(g.pka_value).hex() == float(99.99 if g.atom.cysteine_bridge else value).hex()
+              results[n] = (start,final)
+              print('SYSTEM',mode,n,'determinants',len(objects),'pKa',[r[1] for r in final])
+
+          cg.NonCovalentlyCoupledGroups.print_system = verify
+          sys.argv=['propka',pdb,'-d']
+          main()
+          assert sorted(results)==[4,8]
+          Path('states.json').write_text(json.dumps(results,sort_keys=True))
+          PY
+          root="$PWD"
+          mkdir candidate oracle
+          for mode in candidate oracle; do
+            base="$root"
+            if [[ "$mode" == oracle ]]; then base="$root/upstream"; fi
+            (cd "$mode" && python -u "$root/verify.py" "$mode" "$base" "$root/AF-O43463-F1-model_v4.pdb" "$root/replay")
+          done
+          cmp candidate/states.json oracle/states.json
+          echo 'MATCH both initial and final states (ordered IDs, labels, targets, hex values and pKa)'
+          ls -l candidate oracle
+          test "$(find candidate -name '*.pka' | wc -l)" = 1
+          test "$(find oracle -name '*.pka' | wc -l)" = 1
+          for path in candidate/*.pka; do
+            test -s "$path"
+            cmp "$path" "oracle/$(basename "$path")"
+          done
+          echo 'MATCH candidate and replay-assisted upstream -d file with controlled group order'
