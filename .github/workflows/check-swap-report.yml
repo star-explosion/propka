@@ -1,0 +1,229 @@
+name: Reproduce #195 with installed propka3 and a single byte range from the EBI archive
+on:
+  push:
+    branches: ['verify/propka-v4-9-groups-4751527']
+permissions:
+  contents: read
+jobs:
+  installed-v4:
+    if: github.repository == 'star-explosion/propka'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 00ab6b7096325b5e2ec896410bcf829d97d1fee0
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check revisions and prepare dependencies
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 00ab6b7096325b5e2ec896410bcf829d97d1fee0
+          test "$(git rev-parse HEAD^)" = ade582712f882ddcb5692327e830562012d375a6
+          test "$(git rev-parse HEAD^^)" = 4751527b2d54a3ebe473dfd08d64fc27662d5be8
+          git diff --check HEAD^^ HEAD
+          git diff --stat HEAD^^ HEAD
+          python -VV
+          lscpu | grep 'Model name'
+          python -m pip install gemmi==0.7.5 numpy==2.6.0
+          python -m pip list
+          git worktree add --detach upstream HEAD^^
+      - name: Fetch one member including its TAR header and validate the filename
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import tarfile,gzip,io
+          from urllib.request import Request,urlopen
+          from pathlib import Path, PurePosixPath
+          src='https://ftp.ebi.ac.uk/pub/databases/alphafold/v4/UP000005640_9606_HUMAN_v4.tar'
+          name='AF-O43463-F1-model_v4.pdb'
+          offset=373869568
+          end=373931526
+          assert offset%512==0 and 0<end-offset<3_000_000
+          req=Request(src,headers={'Range':f'bytes={offset-512}-{end}'})
+          with urlopen(req,timeout=60) as stream:
+              ranges=stream.headers.get('Content-Range','')
+              print('RANGE',stream.status,ranges,stream.headers.get('Last-Modified'),stream.url)
+              assert stream.status==206 and ranges.startswith(f'bytes {offset-512}-{end}/')
+              member=tarfile.TarInfo.frombuf(stream.read(512),'utf-8','strict')
+              assert PurePosixPath(member.name).name==name+'.gz' and member.isfile()
+              assert member.size==end-offset+1
+              data=stream.read(member.size+1)
+              assert len(data)==member.size
+          with gzip.GzipFile(fileobj=io.BytesIO(data)) as f:
+              pdb=f.read(3000001)
+          assert len(pdb)<=3000000 and b'O43463' in pdb and pdb.count(b'\nATOM  ')>1000
+          Path(name).write_bytes(pdb)
+          print('V4',name,member.name,member.size,len(pdb),pdb.count(b'\nATOM  '))
+          PY
+      - name: Compare the unmodified main entry points with and without -d under a 256 MiB address space limit
+        env:
+          PYTHONHASHSEED: '0'
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          from pathlib import Path
+          import os,sys,subprocess,resource,json
+          root=Path.cwd()
+          limit=256
+          pdb=root/'AF-O43463-F1-model_v4.pdb'
+          child=r"""
+          import sys,resource,os,time,json,signal,traceback,logging
+          from pathlib import Path
+          base,path,mode,limit,seconds=sys.argv[1:]
+          limit=int(limit)*1024**2
+          resource.setrlimit(resource.RLIMIT_AS,(limit,limit))
+          resource.setrlimit(resource.RLIMIT_FSIZE,(24*1024**2,24*1024**2))
+          def alarm(sig, frame):
+              raise TimeoutError('wall clock bound')
+          signal.signal(signal.SIGALRM,alarm)
+          signal.alarm(int(seconds))
+          t=time.perf_counter()
+          from propka import coupled_groups as cg
+          from propka.run import main
+          assert Path(cg.__file__).resolve()==Path(base)/'propka/coupled_groups.py'
+          sizes=[]
+          if mode=='inventory':
+              def observe(self,con,system):
+                  assert len(set(g.label for g in system))==len(system)
+                  sizes.append(len(system))
+              cg.NonCovalentlyCoupledGroups.print_system=observe
+          sys.argv=['propka',path]+([] if mode=='normal'else['-d'])+(['--log-level','INFO'] if mode=='explicit' else [])
+          status='complete'
+          trace=[]
+          try:
+              main()
+          except (MemoryError,TimeoutError) as exc:
+              status=type(exc).__name__
+              trace=[(Path(f.filename).name,f.lineno,f.name) for f in traceback.extract_tb(exc.__traceback__)][-8:]
+          signal.alarm(0)
+          elapsed=time.perf_counter()-t
+          peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          Path('row.json').write_text(json.dumps(dict(status=status,path=trace,seconds=round(elapsed,3),peakKiB=peak,sizes=sorted(sizes),lib=logging.getLogger("propka.lib").getEffectiveLevel(),report=cg._LOGGER.getEffectiveLevel())))
+          """
+
+          def run(mode,sec):
+              rows=[]
+              for index,source in enumerate([root/'upstream',root]):
+                  out=root/(mode+str(index))
+                  out.mkdir()
+                  cmd=[sys.executable,'-c',child,str(source),str(pdb),mode,str(limit),str(sec)]
+                  env={**os.environ,'PYTHONPATH':str(source),'PYTHONHASHSEED':'0','OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'}
+                  with (out/'stdout').open('wb') as stdout, (out/'stderr').open('wb') as stderr:
+                      proc=subprocess.run(cmd,cwd=out,env=env,timeout=sec+12,stdout=stdout,stderr=stderr)
+                  if proc.returncode:
+                      print('ERROR',mode,index,proc.returncode,(out/'stderr').read_bytes()[-450:],flush=True)
+                      sys.exit(1)
+                  v=json.loads((out/'row.json').read_text())
+                  print('ROW',mode,index,json.dumps(v),flush=True)
+                  rows.append(v)
+              if mode=='normal':
+                  assert all(r['status']=='complete' for r in rows)
+                  for key in [pdb.stem+'.pka','stdout','stderr']:
+                      assert (root/'normal0'/key).read_bytes()==(root/'normal1'/key).read_bytes()
+                  print('BASELINE both normal CLI runs complete, output files and standard streams match',flush=True)
+              if mode=='inventory':
+                  assert all(r['status']=='complete' for r in rows) and rows[0]['sizes']==rows[1]['sizes']
+                  for n in sorted(set(rows[0]['sizes'])):
+                      pairs=n*(n-1)//2
+                      print('SYSTEM',n,'groups',rows[0]['sizes'].count(n),'systems',pairs,'pairs',((1<<pairs)-1 if pairs<64 else 'over 2^63'),'sections per system',flush=True)
+              return rows
+          run('normal',20)
+          inv=run('inventory',20)
+          sizes=inv[0]['sizes']
+          assert inv[0]['sizes']==[4,9]
+          for mode in ('details','explicit'):
+              old,new=run(mode,35)
+              for row in (old,new):
+                  assert row['lib']==20 and row['report']==30
+              assert old['status']=='MemoryError' and any(f[2]=='generate_combinations' for f in old['path'])
+              assert new['status']=='complete'
+              target=root/(mode+'1')/(pdb.stem+'_alt_state.pka')
+              assert target.stat().st_size>2000
+              print('EXACT_RESULT',mode,old['status'],new['status'],new['seconds'],new['peakKiB'],target.name,target.stat().st_size)
+          print('NO_COMPLETE_UNMODIFIED_UPSTREAM_DETAILS_FILE')
+          PY
+      - name: Install both entry points and compare fresh propka3 processes
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+          SETUPTOOLS_SCM_PRETEND_VERSION: '3.0.0.dev0'
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -u - <<'PY'
+          from pathlib import Path
+          import subprocess, sys, os, statistics, resource, venv
+          root=Path.cwd()
+          fixture=root/'AF-O43463-F1-model_v4.pdb'
+          dest=root.parent/'propka-installed-check'
+          dest.mkdir()
+          os.environ.pop('PYTHONPATH',None)
+          bins=[]
+          for k,src in enumerate([root/'upstream',root]):
+              folder=dest/str(k)
+              folder.mkdir()
+              prefix=folder/'env'
+              venv.EnvBuilder(system_site_packages=True,with_pip=False).create(prefix)
+              py=prefix/'bin/python'
+              cmd=prefix/'bin/propka3'
+              subprocess.run([sys.executable,'-m','pip','--python',str(py),'install','--no-deps',str(src)],cwd=folder,check=True)
+              assert cmd.is_file()
+              probe="import sys,propka;from pathlib import Path;import propka.coupled_groups as cg;assert propka.__version__=='3.0.0.dev0';assert Path(cg.__file__).is_relative_to(sys.prefix);assert Path(cg.__file__).read_bytes()==Path(sys.argv[1]).read_bytes();print('CHECKED',propka.__version__,cg.__file__)"
+              subprocess.run([str(py),'-c',probe,str(src/'propka/coupled_groups.py')],cwd=folder,check=True)
+              bins.append(cmd)
+          def bound():
+              resource.setrlimit(resource.RLIMIT_AS,(256*1024**2,)*2)
+              resource.setrlimit(resource.RLIMIT_FSIZE,(4*1024**2,)*2)
+          rows={}
+          outputs={}
+          # Reproduce the issue once before timing the candidate. The failing version
+          # does not produce a reference .pka or a meaningful runtime with -d.
+          def run(key, i):
+              k=0 if key.startswith('old') else 1
+              details=key.endswith('details')
+              wd=dest/(key+str(i))
+              wd.mkdir()
+              args=[str(bins[k])]+(['-d'] if details else [])+[str(fixture)]
+              with (wd/'out').open('wb') as out,(wd/'err').open('wb') as err:
+                  proc=subprocess.run(['/usr/bin/time','-f','%e %M','-o','metrics']+args,cwd=wd,env={**os.environ,'PYTHONHASHSEED':'0'},stdout=out,stderr=err,preexec_fn=bound,timeout=30)
+              text=(wd/'out').read_bytes()
+              errors=(wd/'err').read_bytes()
+              elapsed,rss=(wd/'metrics').read_text().strip().splitlines()[-1].split()
+              results=list(wd.glob('*.pka'))
+              if key=='old-details':
+                  assert proc.returncode!=0 and b'MemoryError' in errors and b'generate_combinations' in errors and not results
+                  print('INSTALLED_OLD_DETAILS',proc.returncode,errors[-1200:].decode())
+                  return
+              assert proc.returncode==0 and len(results)==1 and b'Swapping the following interactions' not in text,errors[-290:]
+              assert results[0].name==fixture.stem+('_alt_state' if details else '')+'.pka'
+              content=results[0].read_bytes()
+              assert len(content)>2000
+              print('CLI',key,i,elapsed,rss,len(content),len(text),len(errors))
+              if not details:
+                  assert (content,text,errors)==outputs.setdefault(('normal',i),(content,text,errors))
+              else:
+                  outputs['details',i]=content
+              if i>=0:rows.setdefault(key,[]).append((float(elapsed),int(rss)))
+          run('old-details',-1)
+          for i in range(-1,6):
+              for key in (['old-normal','new-normal','new-details'] if i%2==0 else ['new-details','new-normal','old-normal']):
+                  run(key,i)
+          for k,v in rows.items():
+              assert len(v)==6
+              print('MEDIAN',k,statistics.median(t for t,r in v),statistics.median(r for t,r in v)/1024,'MiB','range_MiB',min(r for t,r in v)/1024,max(r for t,r in v)/1024)
+          print('NORMAL_BYTE_MATCH',7)
+          reports=[outputs['details',i] for i in range(-1,6)]
+          print('DETAILS_DISTINCT',len(set(reports)))
+          print('DETAILS_DIFFERENT_LINES',[sum(l!=r for l,r in zip(blob.splitlines(),reports[0].splitlines(),strict=True)) for blob in reports])
+          PY
