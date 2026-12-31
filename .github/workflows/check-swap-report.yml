@@ -1,0 +1,129 @@
+name: Measure peak RSS in fresh processes for PROPKA swap reports
+on:
+  push:
+    branches: ['verify/propka-swap-rss-7b42157']
+permissions:
+  contents: read
+jobs:
+  rss:
+    if: github.repository == 'star-explosion/propka'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 17
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: f4ca6749e2ed384abb0eac309dc95425f3f69e50
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check revisions and prepare dependencies
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = f4ca6749e2ed384abb0eac309dc95425f3f69e50
+          test "$(git rev-parse HEAD^)" = 7b42157976b375cf7ab3790f3abfe1e2a92df3f7
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          python -VV
+          lscpu | grep 'Model name'
+          python -m pip install gemmi numpy
+          python -m pip list
+          git worktree add --detach upstream HEAD^
+      - name: Compare standard output, final states, timing and ru_maxrss on Linux
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import filecmp
+          import json
+          import os
+          import statistics as st
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          child=r"""
+          import sys,logging,resource,time,json
+          from pathlib import Path
+          resource.setrlimit(resource.RLIMIT_AS,(1024**3,1024**3))
+          resource.setrlimit(resource.RLIMIT_FSIZE,(160*1024**2,160*1024**2))
+          start=time.perf_counter()
+          from propka import coupled_groups as cg
+          from propka.run import main,single
+          from propka.conformation_container import ConformationContainer
+          base,case,level=sys.argv[1:]
+          assert Path(cg.__file__).resolve()==Path(base)/'propka/coupled_groups.py'
+          log=cg._LOGGER
+          log.setLevel(int(level))
+          if case=='natural':
+              get_systems=ConformationContainer.get_coupled_systems
+              def stable(self,*a,**kw):
+                  systems=[sorted(group,key=lambda g:g.label) for group in get_systems(self,*a,**kw)]
+                  yield from sorted(systems,key=lambda row:[g.label for g in row])
+              ConformationContainer.get_coupled_systems=stable
+              sys.argv=['propka','-d',str(Path.cwd().parent/'tests/pdb/1FTJ-Chain-A.pdb')]
+              main()
+              assert Path('1FTJ-Chain-A_alt_state.pka').exists()
+              report=None
+              state=None
+          else:
+              molecule=single(Path.cwd().parent/'tests/pdb/4DFR.pdb',write_pka=False)
+              conf=molecule.conformations[molecule.conformation_names[0]]
+              group_list=conf.get_titratable_groups()
+              groups=group_list[:int(case)]
+              assert len(groups)==int(case)
+              log.addHandler(logging.StreamHandler(sys.stdout))
+              log.propagate=False
+              reporter=cg.NonCovalentlyCoupledGroups()
+              reporter.parameters=conf.parameters
+              t=time.perf_counter()
+              reporter.print_system(conf,groups)
+              report=time.perf_counter()-t
+              state=[(g.label,g.pka_value,g.get_determinant_string())for g in group_list]
+          elapsed=time.perf_counter()-start
+          rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          Path('state.json').write_text(json.dumps(state))
+          Path('metrics.json').write_text(json.dumps(dict(seconds=elapsed,report=report,kib=rss)))
+          """
+          root=Path.cwd()
+          sources=[root/'upstream',root]
+          outdirs=[root/'before-output',root/'after-output']
+          for p in outdirs:p.mkdir()
+          for case,level in [('natural',20),('5',20),('6',20),('6',30)]:
+              samples=[[],[]]
+              for i in range(-1,4):
+                  for k in ([0,1]if i%2==0 else [1,0]):
+                      path=outdirs[k]
+                      with (path/'stdout').open('wb') as fp:
+                          cmd=[sys.executable,'-c',child,str(sources[k]),case,str(level)]
+                          start=time.perf_counter()
+                          result=subprocess.run(cmd,cwd=path,stdout=fp,stderr=subprocess.PIPE,timeout=70,env={**os.environ,'PYTHONPATH':str(sources[k]),'PYTHONHASHSEED':'0'})
+                          wall=time.perf_counter()-start
+                      if result.returncode:
+                          print('FAILED',case,level,k,result.returncode,result.stderr[-700:],flush=True)
+                          sys.exit(1)
+                      row=json.loads((path/'metrics.json').read_text())
+                      row['wall']=wall
+                      row['bytes']=(path/'stdout').stat().st_size
+                      if i>=0:samples[k].append(row)
+                  for name in ['state.json','stdout']+(['1FTJ-Chain-A_alt_state.pka']if case=='natural'else[]):
+                      if not filecmp.cmp(outdirs[0]/name,outdirs[1]/name,shallow=False):
+                          print('DIFF',name,case,level,[(p/name).stat().st_size for p in outdirs],flush=True)
+                          sys.exit(1)
+              with (outdirs[0]/'stdout').open() as f:
+                  sections=sum(line.startswith('Swapping the following interactions:')for line in f)
+              assert sections==({'natural':7,'5':1023,'6':32767}[case] if level==20 else 0)
+              print('OUTPUT',case,level,sections,row['bytes'],flush=True)
+              print('SAMPLES',case,level,json.dumps(samples),flush=True)
+              for key in ['kib','wall','report']:
+                  if row[key] is None:continue
+                  a,b=[[t[key]for t in series] for series in samples]
+                  print('MEDIAN',case,level,key,st.median(a),st.median(b),st.median(100-100*y/x for x,y in zip(a,b)),sum(y<x for x,y in zip(a,b)),flush=True)
+          PY
+          git diff --exit-code HEAD -- propka tests
