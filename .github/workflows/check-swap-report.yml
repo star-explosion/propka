@@ -1,0 +1,175 @@
+name: Check Windows, installed CLI and multi-record report output
+on:
+  push:
+    branches: ['verify/windows-swap-report-e131a72']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'star-explosion/propka'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        python: ['3.10', '3.12', '3.14']
+        include:
+          - os: ubuntu-latest
+            python: '3.11'
+          - os: ubuntu-latest
+            python: '3.13'
+    env:
+      SETUPTOOLS_SCM_PRETEND_VERSION_FOR_PROPKA: 3.0.0.dev0
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: e131a72ca6d308bbb7a29fe6550b28505e9a2996
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify exact source trees and test dependencies
+        id: deps
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = e131a72ca6d308bbb7a29fe6550b28505e9a2996
+          test "$(git rev-parse HEAD^)" = f4ca6749e2ed384abb0eac309dc95425f3f69e50
+          test "$(git rev-parse HEAD^^)" = 7b42157976b375cf7ab3790f3abfe1e2a92df3f7
+          git diff --check HEAD^^ HEAD
+          git diff --stat HEAD^^ HEAD
+          git worktree add --detach ../parent HEAD^^
+          python -VV
+          python -m pip install --upgrade pip
+          python -m pip install coverage pytest flake8 gemmi numpy
+          python -m pip list
+      - name: Check lint and coverage with the original and candidate sources
+        run: |
+          set -euo pipefail
+          for folder in ../parent .; do
+            (cd "$folder"
+              python -c "from propka import coupled_groups as cg;from pathlib import Path;print(cg.__file__);assert Path(cg.__file__).resolve()==Path('propka/coupled_groups.py').resolve()"
+              python -m flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+              python -m coverage run -m pytest -q --tb=short
+              python -m coverage report -m
+            )
+          done
+      - name: Compare installed entry points, pKa output, line endings and final state
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cat > ../reports.py <<'PY'
+          import filecmp, json, os, subprocess, sys, venv
+          from pathlib import Path
+          
+          root=Path.cwd()
+          windows=sys.platform=='win32'
+          assert windows==(os.environ['RUNNER_OS']=='Windows')
+          os.environ.pop('PYTHONPATH', None)
+          scratch=root.parent/'cli-checks'
+          scratch.mkdir()
+          report_code=r"""
+          from pathlib import Path
+          import logging, sys, json
+          from propka import coupled_groups as cg
+          from propka.run import main, single
+          from propka.conformation_container import ConformationContainer
+          level,fixture,mode=sys.argv[1:]
+          log=cg._LOGGER
+          log.setLevel(int(level))
+          if mode=='ordered':
+              get=ConformationContainer.get_coupled_systems
+              def stable(self,*a,**kw):
+                  systems=[sorted(group,key=lambda g:g.label) for group in get(self,*a,**kw)]
+                  yield from sorted(systems,key=lambda row:[g.label for g in row])
+              ConformationContainer.get_coupled_systems=stable
+              sys.argv=['propka3','-d',fixture]
+              main()
+              assert len(list(Path('.').glob('*.pka')))==1
+          else:
+              m=single(fixture,write_pka=False)
+              conf=m.conformations[m.conformation_names[0]]
+              groups=conf.get_titratable_groups()
+              assert len(groups)>=5
+              log.propagate=False
+              handler=logging.StreamHandler(sys.stdout)
+              log.addHandler(handler)
+              sizes=[]
+              def measure(record):
+                  sizes.append(len(record.getMessage()))
+                  return True
+              handler.addFilter(measure)
+              r=cg.NonCovalentlyCoupledGroups()
+              r.parameters=conf.parameters
+              r.print_system(conf,groups[:5])
+              state=[(g.label,g.pka_value.hex(),g.get_determinant_string())for g in groups]
+              Path('state.json').write_text(json.dumps(state))
+              Path('sizes.json').write_text(json.dumps(sizes))
+          """
+          sets=[]
+          for j,src in enumerate((root.parent/'parent',root)):
+              d=scratch/str(j)
+              d.mkdir()
+              venv.EnvBuilder(system_site_packages=True,with_pip=False).create(d/'env')
+              tools=d/'env'/('Scripts' if windows else 'bin')
+              py=tools/('python.exe' if windows else 'python')
+              cmd=tools/('propka3.exe' if windows else 'propka3')
+              subprocess.run([sys.executable,'-m','pip','--python',str(py),'install','--no-deps',str(src)],cwd=d,check=True)
+              assert cmd.is_file() and py.is_file()
+              probe="import sys,propka;import propka.coupled_groups as cg;from pathlib import Path;print('PACKAGE',propka.__version__,cg.__file__);assert propka.__version__=='3.0.0.dev0';assert Path(cg.__file__).is_relative_to(sys.prefix);assert Path(cg.__file__).read_text()==Path(sys.argv[1]).read_text()"
+              subprocess.run([str(py),'-c',probe,str(src/'propka/coupled_groups.py')],cwd=d,check=True)
+              runs={}
+              for name,mode,level in [
+                      ('1FTJ-Chain-A','cli',0),('1FTJ-Chain-A','details',0),
+                      ('1HPX','details',0),('4DFR','details',0),
+                      ('1FTJ-Chain-A','ordered',20),('1FTJ-Chain-A','ordered',30),
+                      ('4DFR','five',20),('4DFR','five',30)]:
+                  key=name+'-'+mode+str(level)
+                  wd=d/key
+                  wd.mkdir()
+                  fixture=str(root/'tests/pdb'/(name+'.pdb'))
+                  if not level: argv=[str(cmd)]+(['-d']if mode=='details'else[])+[fixture]
+                  else: argv=[str(py),'-c',report_code,str(level),fixture,mode]
+                  with (wd/'out').open('wb')as out,(wd/'err').open('wb')as err:
+                      rc=subprocess.run(argv,cwd=wd,stdout=out,stderr=err,timeout=80,env={**os.environ,'PYTHONHASHSEED':'0'}).returncode
+                  if rc:
+                      print('STDERR',key,(wd/'err').read_bytes()[-1100:])
+                      raise RuntimeError(key,rc)
+                  text=(wd/'out').read_bytes()
+                  count=text.count(b'Swapping the following interactions:')
+                  crlf=text.count(b'\r\n')
+                  lf=text.count(b'\n')
+                  sizes=json.loads((wd/'sizes.json').read_text())if mode=='five'else []
+                  print('RESULT',j,key,len(text),count,'lines',lf,'crlf',crlf,'records',len(sizes),'largest',max(sizes,default=0),flush=True)
+                  if mode=='five':
+                      assert (wd/'state.json').is_file()
+                      assert count==(1023 if level==20 else 0)
+                      if level==20:
+                          assert lf>500 and (crlf==lf if windows else crlf==0)
+                          if j==1:assert len(sizes)>3 and max(sizes)<100000
+                          else:assert len(sizes)==3 and max(sizes)>1000000
+                  else:
+                      assert len(list(wd.glob('*.pka')))==1
+                      assert count==(7 if level==20 else 0)
+                  runs[key]=wd
+              sets.append(runs)
+          assert list(sets[0])==list(sets[1])
+          for k,v in sets[0].items():
+              other=sets[1][k]
+              files=lambda p:sorted(x.name for x in p.iterdir() if x.is_file() and x.name!='sizes.json')
+              assert files(v)==files(other)
+              flags={t:filecmp.cmp(v/t,other/t,shallow=False) for t in files(v)}
+              print('SAME',k,flags)
+              assert all(flags.values()),(k,flags)
+          print('COMPARED',len(sets[0]),sys.platform,sys.version_info[:2])
+          PY
+          python -u ../reports.py
+          git diff --exit-code HEAD -- propka tests
