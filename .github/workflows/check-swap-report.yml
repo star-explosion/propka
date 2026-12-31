@@ -1,0 +1,956 @@
+name: Check PROPKA reporting after grid update
+on:
+  push:
+    branches: ['verify/propka-grid-base-4751527']
+permissions:
+  contents: read
+jobs:
+  rss:
+    if: github.repository == 'star-explosion/propka'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 17
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 00ab6b7096325b5e2ec896410bcf829d97d1fee0
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check revisions and prepare dependencies
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 00ab6b7096325b5e2ec896410bcf829d97d1fee0
+          test "$(git rev-parse HEAD^)" = ade582712f882ddcb5692327e830562012d375a6
+          test "$(git rev-parse HEAD^^)" = 4751527b2d54a3ebe473dfd08d64fc27662d5be8
+          git diff --check HEAD^^ HEAD
+          git diff --stat HEAD^^ HEAD
+          python -VV
+          lscpu | grep 'Model name'
+          python -m pip install gemmi==0.7.5 numpy==2.6.0
+          python -m pip list
+          git worktree add --detach upstream HEAD^^
+      - name: Test AF-O43463-F1-model_v6.pdb under a 256 MiB address space cap
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import os
+          import sys
+          import json
+          import itertools
+          import subprocess
+          from pathlib import Path
+          import urllib.request
+          import urllib.error
+          import time
+          import resource
+          from urllib.parse import urlparse
+
+          root=Path.cwd()
+          limit=256
+          print('LIMIT',limit,'MiB RLIMIT_AS per subprocess, report peak RSS separately')
+          # Independently test v6. This is not the v4 model named in #195.
+          def fetch(version):
+              name=f'AF-O43463-F1-model_v{version}.pdb'
+              for origin in ['https://alphafold.ebi.ac.uk/files/', 'https://storage.googleapis.com/public-datasets-deepmind-alphafold/structures/']:
+                  url=origin+name
+                  try:
+                      with urllib.request.urlopen(url,timeout=23) as f:
+                          buf=f.read(3_000_001)
+                          final=urlparse(f.url)
+                          print('FETCH',url,f.status,final.hostname,final.path,len(buf),f.headers.get('Last-Modified'),flush=True)
+                  except (OSError,urllib.error.URLError) as e:
+                      print('SOURCE unavailable',url,str(e)[:110],flush=True)
+                      continue
+                  if not final.path.endswith('/'+name) or len(buf)>3_000_000 or b'O43463'not in buf or buf.count(b'\nATOM  ')<1000:
+                      print('REJECT name, size or model ID mismatch',flush=True)
+                      continue
+                  pdb=root/name
+                  pdb.write_bytes(buf)
+                  print('INPUT',name,'bytes',len(buf),'atom records',buf.count(b'\nATOM  '),flush=True)
+                  return pdb
+              return None
+          pdb=fetch(6)
+          if pdb is None:
+              sys.exit('No matching public PDB version retrieved')
+
+          child=r"""
+          import sys,resource,os,time,json,signal,traceback
+          from pathlib import Path
+          base,path,mode,limit,seconds=sys.argv[1:]
+          limit=int(limit)*1024**2
+          resource.setrlimit(resource.RLIMIT_AS,(limit,limit))
+          resource.setrlimit(resource.RLIMIT_FSIZE,(24*1024**2,24*1024**2))
+          def alarm(sig, frame):
+              raise TimeoutError('wall clock bound')
+          signal.signal(signal.SIGALRM,alarm)
+          signal.alarm(int(seconds))
+          t=time.perf_counter()
+          from propka import coupled_groups as cg
+          from propka.run import main
+          assert Path(cg.__file__).resolve()==Path(base)/'propka/coupled_groups.py'
+          sizes=[]
+          if mode=='inventory':
+              def observe(self,con,system):
+                  assert len(set(g.label for g in system))==len(system)
+                  sizes.append(len(system))
+              cg.NonCovalentlyCoupledGroups.print_system=observe
+          sys.argv=['propka',path]+([] if mode=='normal'else['-d'])
+          status='complete'
+          trace=[]
+          try:
+              main()
+          except (MemoryError,TimeoutError) as exc:
+              status=type(exc).__name__
+              trace=[(Path(f.filename).name,f.lineno,f.name) for f in traceback.extract_tb(exc.__traceback__)][-8:]
+          signal.alarm(0)
+          elapsed=time.perf_counter()-t
+          peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          Path('row.json').write_text(json.dumps(dict(status=status,path=trace,seconds=round(elapsed,3),peakKiB=peak,sizes=sorted(sizes))))
+          """
+
+          def run(mode,sec):
+              rows=[]
+              for index,source in enumerate([root/'upstream',root]):
+                  out=root/(mode+str(index))
+                  out.mkdir()
+                  cmd=[sys.executable,'-c',child,str(source),str(pdb),mode,str(limit),str(sec)]
+                  env={**os.environ,'PYTHONPATH':str(source),'PYTHONHASHSEED':'0','OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'}
+                  with (out/'stdout').open('wb') as stdout, (out/'stderr').open('wb') as stderr:
+                      proc=subprocess.run(cmd,cwd=out,env=env,timeout=sec+12,stdout=stdout,stderr=stderr)
+                  if proc.returncode:
+                      print('ERROR',mode,index,proc.returncode,(out/'stderr').read_bytes()[-450:],flush=True)
+                      sys.exit(1)
+                  v=json.loads((out/'row.json').read_text())
+                  print('ROW',mode,index,json.dumps(v),flush=True)
+                  rows.append(v)
+              if mode=='normal':
+                  assert all(r['status']=='complete' for r in rows)
+                  for key in [pdb.stem+'.pka','stdout','stderr']:
+                      assert (root/'normal0'/key).read_bytes()==(root/'normal1'/key).read_bytes()
+                  print('BASELINE both normal CLI runs complete, output files and standard streams match',flush=True)
+              if mode=='inventory':
+                  assert all(r['status']=='complete' for r in rows) and rows[0]['sizes']==rows[1]['sizes']
+                  for n in sorted(set(rows[0]['sizes'])):
+                      pairs=n*(n-1)//2
+                      print('SYSTEM',n,'groups',rows[0]['sizes'].count(n),'systems',pairs,'pairs',((1<<pairs)-1 if pairs<64 else 'over 2^63'),'sections per system',flush=True)
+              return rows
+          run('normal',20)
+          inv=run('inventory',20)
+          sizes=inv[0]['sizes']
+          details=run('details',100 if max(sizes,default=0)<=7 else 24)
+          if details[0]['status']=='MemoryError':
+              assert any(f[0] in ('lib.py','coupled_groups.py') for f in details[0]['path'])
+          assert details[1]['status']=='complete' and details[0]['status']=='MemoryError'
+          assert any(f[2]=='generate_combinations'for f in details[0]['path']) and sizes==[4,8]
+          assert (root/'details1'/(pdb.stem+'_alt_state.pka')).stat().st_size>2000
+          print('V6_ALT', (root/'details1'/(pdb.stem+'_alt_state.pka')).stat().st_size,'bytes. No completed original -d output for comparison.')
+          for i,r in enumerate(details):
+              if r['status']=='complete':
+                  assert (root/('details'+str(i))/(pdb.stem+'_alt_state.pka')).is_file()
+          if all(r['status']=='complete'for r in details):
+              print('BOTH_COMPLETE alt pka equal',(root/'details0'/(pdb.stem+'_alt_state.pka')).read_bytes()==(root/'details1'/(pdb.stem+'_alt_state.pka')).read_bytes(),flush=True)
+          print('LIMITED_RESULT',pdb.name,'before',details[0]['status'],'after',details[1]['status'],flush=True)
+          PY
+      - name: Compare standard output, final states, timing and ru_maxrss on Linux
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import filecmp
+          import json
+          import os
+          import statistics as st
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          child=r"""
+          import sys,logging,resource,time,json
+          from pathlib import Path
+          resource.setrlimit(resource.RLIMIT_AS,(1024**3,1024**3))
+          resource.setrlimit(resource.RLIMIT_FSIZE,(160*1024**2,160*1024**2))
+          start=time.perf_counter()
+          from propka import coupled_groups as cg
+          from propka.run import main,single
+          from propka.conformation_container import ConformationContainer
+          base,case,level=sys.argv[1:]
+          assert Path(cg.__file__).resolve()==Path(base)/'propka/coupled_groups.py'
+          log=cg._LOGGER
+          log.setLevel(int(level))
+          if case=='natural':
+              get_systems=ConformationContainer.get_coupled_systems
+              def stable(self,*a,**kw):
+                  systems=[sorted(group,key=lambda g:g.label) for group in get_systems(self,*a,**kw)]
+                  yield from sorted(systems,key=lambda row:[g.label for g in row])
+              ConformationContainer.get_coupled_systems=stable
+              sys.argv=['propka','-d',str(Path.cwd().parent/'tests/pdb/1FTJ-Chain-A.pdb')]
+              main()
+              assert Path('1FTJ-Chain-A_alt_state.pka').exists()
+              report=None
+              state=None
+          else:
+              molecule=single(Path.cwd().parent/'tests/pdb/4DFR.pdb',write_pka=False)
+              conf=molecule.conformations[molecule.conformation_names[0]]
+              group_list=conf.get_titratable_groups()
+              groups=group_list[:int(case)]
+              assert len(groups)==int(case)
+              log.addHandler(logging.StreamHandler(sys.stdout))
+              log.propagate=False
+              reporter=cg.NonCovalentlyCoupledGroups()
+              reporter.parameters=conf.parameters
+              t=time.perf_counter()
+              reporter.print_system(conf,groups)
+              report=time.perf_counter()-t
+              state=[(g.label,g.pka_value,g.get_determinant_string())for g in group_list]
+          elapsed=time.perf_counter()-start
+          rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          Path('state.json').write_text(json.dumps(state))
+          Path('metrics.json').write_text(json.dumps(dict(seconds=elapsed,report=report,kib=rss)))
+          """
+          root=Path.cwd()
+          sources=[root/'upstream',root]
+          outdirs=[root/'before-output',root/'after-output']
+          for p in outdirs:p.mkdir()
+          for case,level in [('natural',20),('5',20),('6',20),('6',30)]:
+              samples=[[],[]]
+              for i in range(-1,4):
+                  for k in ([0,1]if i%2==0 else [1,0]):
+                      path=outdirs[k]
+                      with (path/'stdout').open('wb') as fp:
+                          cmd=[sys.executable,'-c',child,str(sources[k]),case,str(level)]
+                          start=time.perf_counter()
+                          result=subprocess.run(cmd,cwd=path,stdout=fp,stderr=subprocess.PIPE,timeout=70,env={**os.environ,'PYTHONPATH':str(sources[k]),'PYTHONHASHSEED':'0'})
+                          wall=time.perf_counter()-start
+                      if result.returncode:
+                          print('FAILED',case,level,k,result.returncode,result.stderr[-700:],flush=True)
+                          sys.exit(1)
+                      row=json.loads((path/'metrics.json').read_text())
+                      row['wall']=wall
+                      row['bytes']=(path/'stdout').stat().st_size
+                      if i>=0:samples[k].append(row)
+                  for name in ['state.json','stdout']+(['1FTJ-Chain-A_alt_state.pka']if case=='natural'else[]):
+                      if not filecmp.cmp(outdirs[0]/name,outdirs[1]/name,shallow=False):
+                          print('DIFF',name,case,level,[(p/name).stat().st_size for p in outdirs],flush=True)
+                          sys.exit(1)
+              with (outdirs[0]/'stdout').open() as f:
+                  sections=sum(line.startswith('Swapping the following interactions:')for line in f)
+              assert sections==({'natural':7,'5':1023,'6':32767}[case] if level==20 else 0)
+              print('OUTPUT',case,level,sections,row['bytes'],flush=True)
+              print('SAMPLES',case,level,json.dumps(samples),flush=True)
+              for key in ['kib','wall','report']:
+                  if row[key] is None:continue
+                  a,b=[[t[key]for t in series] for series in samples]
+                  print('MEDIAN',case,level,key,st.median(a),st.median(b),st.median(100-100*y/x for x,y in zip(a,b)),sum(y<x for x,y in zip(a,b)),flush=True)
+          PY
+          git diff --exit-code HEAD -- propka tests
+  check:
+    if: github.repository == 'star-explosion/propka'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 17
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 00ab6b7096325b5e2ec896410bcf829d97d1fee0
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check revisions and prepare dependencies
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 00ab6b7096325b5e2ec896410bcf829d97d1fee0
+          test "$(git rev-parse HEAD^)" = ade582712f882ddcb5692327e830562012d375a6
+          test "$(git rev-parse HEAD^^)" = 4751527b2d54a3ebe473dfd08d64fc27662d5be8
+          git diff --check HEAD^^ HEAD
+          git diff --stat HEAD^^ HEAD
+          python -VV
+          lscpu | grep 'Model name'
+          python -m pip install gemmi numpy pytest flake8 mypy types-setuptools
+          python -m pip list
+          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+      - name: Check types
+        if: matrix.python == '3.12'
+        run: mypy
+      - name: Parent and candidate regression suites
+        run: |
+          set -euo pipefail
+          git worktree add --detach upstream HEAD^^
+          python -m pytest -q tests
+          (cd upstream && python -m pytest -q tests)
+          cp tests/test_coupled_groups.py upstream/tests/
+          cd upstream
+          set +e
+          python -m pytest --show-capture=no -q tests/test_coupled_groups.py > regression.txt
+          rc=$?
+          set -e
+          cat regression.txt
+          test "$rc" = 1
+          grep -F 'assert 1 > 1' regression.txt
+      - name: Compare full reports, final group values and peak allocations on synthetic groups
+        if: always() && !cancelled() && matrix.python == '3.12'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 00ab6b7096325b5e2ec896410bcf829d97d1fee0
+          test "$(git -C upstream rev-parse HEAD)" = 4751527b2d54a3ebe473dfd08d64fc27662d5be8
+          python -u - <<'PY'
+          import filecmp
+          import gc
+          import importlib.util
+          import itertools
+          import logging
+          import os
+          from pathlib import Path
+          import resource
+          import statistics
+          import sys
+          import time
+          import tracemalloc
+          from types import SimpleNamespace
+          from propka import coupled_groups as new
+          from propka.lib import generate_combinations
+
+          spec = importlib.util.spec_from_file_location('previous_report', Path('upstream/propka/coupled_groups.py'))
+          old = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(old)
+          resource.setrlimit(resource.RLIMIT_AS,(1024**3,1024**3))
+          print('SOURCES',new.__file__,old.__file__,flush=True)
+          assert Path(new.__file__).resolve()==Path('propka/coupled_groups.py').resolve()
+          for m in range(11):
+              inputs=list(range(m))
+              ref=generate_combinations(iter(inputs))
+              actual=[list(itertools.compress(inputs,flags)) for flags in itertools.product((True,False),repeat=m) if any(flags)]
+              assert ref==actual and len(ref)==(1<<m)-1
+          print('ORDER matched nonempty subsets of 0-10 pairs',flush=True)
+
+          def measure(module,n,stream,trace,level=logging.INFO):
+              # Exercise the real formatter with synthetic labels. Swap state feeds the next report.
+              reporter=module.NonCovalentlyCoupledGroups()
+              reporter.is_coupled_protonation_state_probability=lambda *a,**kw:{}
+              reporter.make_data_to_string=lambda data,a,b:a.label+' '+b.label
+              swaps=0
+              groups=[SimpleNamespace(label='G%02d'%i,value=i) for i in range(n)]
+              for g in groups:
+                  g.get_determinant_string=lambda g=g:'value %02d'%g.value
+              def swap(a,b):
+                  nonlocal swaps
+                  a[0].value,b[0].value=b[0].value,a[0].value
+                  swaps+=1
+              reporter.swap_interactions=swap
+              con=SimpleNamespace(calculate_folding_energy=None)
+              log=module._LOGGER
+              log.setLevel(level)
+              log.propagate=False
+              handler=logging.StreamHandler(stream)
+              log.addHandler(handler)
+              gc.collect()
+              if trace:tracemalloc.start()
+              start=time.perf_counter()
+              reporter.print_system(con,groups)
+              dt=time.perf_counter()-start
+              peak=tracemalloc.get_traced_memory()[1] if trace else None
+              if trace:tracemalloc.stop()
+              log.removeHandler(handler)
+              handler.close()
+              pairs=n*(n-1)//2
+              assert swaps==(pairs*2**(pairs-1) if pairs else 0)
+              return [g.value for g in groups],swaps,peak,dt
+
+          for n in range(7):
+              outputs=[]
+              for idx,module in enumerate([old,new]):
+                  with open('report%d'%idx,'w') as f:
+                      outputs.append(measure(module,n,f,False))
+              assert outputs[0][:2]==outputs[1][:2]
+              assert filecmp.cmp('report0','report1',shallow=False)
+              print('BYTE_MATCH',n,'groups',outputs[0][1],'swaps',os.stat('report0').st_size,'bytes',outputs[0][0],flush=True)
+
+          with open(os.devnull,'w') as sink:
+              for n in [4,5,6]:
+                  peaks=[measure(mod,n,sink,True)[2] for mod in (old,new)]
+                  print('PEAK groups',n,'bytes old/new',peaks,flush=True)
+                  if n==6:assert peaks[0] > 20*peaks[1]
+              for n in [4,5,6]:
+                  samples=[[],[]]
+                  for i in range(-2,6):
+                      for k in ([0,1] if i%2==0 else [1,0]):
+                          dt=measure([old,new][k],n,sink,False)[3]
+                          if i>=0:samples[k].append(dt)
+                  print('TIME',n,'seconds',samples,'medians',list(map(statistics.median,samples)),'paired change %',statistics.median(100*(b/a-1)for a,b in zip(*samples)),flush=True)
+
+          # Verify real object identities, order and bitwise floating-point values for both branches.
+          from propka.atom import Atom
+          from propka.group import Group
+          from propka.determinant import Determinant
+          from propka.parameters import Parameters
+          import random
+          def compare(module,labels,seed,level):
+              rng=random.Random(seed)
+              reporter=module.NonCovalentlyCoupledGroups()
+              reporter.parameters=Parameters()
+              labels=list(labels)+['outside']
+              groups=[Group(Atom()) for _ in labels]
+              for g,label in zip(groups,labels):
+                  g.label=label
+                  g.intrinsic_pka=4.
+                  g.model_pka=rng.choice([0.,1.,11.])
+              ordinal={}
+              for i,g in enumerate(groups):
+                  for field in g.determinants:
+                      for j,h in enumerate(groups):
+                          if i==j:continue
+                          for _ in range(rng.randrange(3)):
+                              d=Determinant(h,rng.choice([0.125,0.2,-0.1,3.01,0.,-3.,-1.e-11]))
+                              ordinal[id(d)]=(len(ordinal),j)
+                              g.determinants[field].append(d)
+                      rng.shuffle(g.determinants[field])
+                  g.calculate_total_pka()
+              con=SimpleNamespace(calculate_folding_energy=lambda **kw:0.)
+              log=module._LOGGER
+              log.setLevel(level)
+              log.propagate=False
+              with open('controlled'+str(module is new),'w')as stream:
+                  handler=logging.StreamHandler(stream)
+                  log.addHandler(handler)
+                  reporter.print_system(con,groups[:-1])
+                  log.removeHandler(handler)
+                  handler.close()
+              byid={id(g):i for i,g in enumerate(groups)}
+              return [(g.pka_value.hex(),[(field,[(ordinal[id(d)],d.label,byid[id(d.group)],d.value.hex())for d in ds]) for field,ds in g.determinants.items()])for g in groups]
+          cases=['', 'A', 'AB','AA','ABC','ABB','ABA','AAA','ABCX','ABAC','ABBA','ABCD','ABCA','AAAA','ABCDE','ABCAD']
+          with_count=0
+          for labels in cases:
+              for seed in range(3 if len(labels)>=5 else 9):
+                  ref=compare(old,labels,seed,logging.INFO)
+                  got=compare(new,labels,seed,logging.INFO)
+                  assert ref==got,(labels,seed,'logged')
+                  assert filecmp.cmp('controlledFalse','controlledTrue',shallow=False)
+                  assert compare(old,labels,seed,logging.WARNING)==compare(new,labels,seed,logging.WARNING)==ref,(labels,seed,'quiet')
+                  with_count+=1
+          print('CONTROL',with_count,'final values, ordered determinant identities, owners, labels and INFO output matched',flush=True)
+          # The groups here come from the bundled file, but their grouping is artificial.
+          from propka.run import single
+          for n in [3,5,6]:
+              for level in [logging.INFO,logging.WARNING]:
+                  results=[]
+                  for k,mod in enumerate([old,new]):
+                      mol=single('tests/pdb/4DFR.pdb',write_pka=False)
+                      con=mol.conformations[mol.conformation_names[0]]
+                      groups=con.get_titratable_groups()[:n]
+                      assert len(groups)==n
+                      log=mod._LOGGER
+                      log.setLevel(level)
+                      log.propagate=False
+                      rep=mod.NonCovalentlyCoupledGroups()
+                      rep.parameters=con.parameters
+                      with open('report%d'%k,'w') as stream:
+                          handler=logging.StreamHandler(stream)
+                          log.addHandler(handler)
+                          start=time.perf_counter()
+                          rep.print_system(con,groups)
+                          elapsed=time.perf_counter()-start
+                          log.removeHandler(handler)
+                          handler.close()
+                      results.append([(g.label,g.pka_value,g.get_determinant_string()) for g in con.get_titratable_groups()])
+                      print('DIRECT',n,level,k,elapsed,os.stat('report%d'%k).st_size,len(results[-1]),flush=True)
+                  assert results[0]==results[1] and filecmp.cmp('report0','report1',shallow=False)
+                  with open('report1') as fp:
+                      count=sum(line.startswith('Swapping the following interactions:') for line in fp)
+                  assert count==((1<<(n*(n-1)//2))-1 if level==logging.INFO else 0)
+                  print('STATE_MATCH',n,level,count,flush=True)
+          PY
+      - name: Compare CLI stdout, stderr and pka files on bundled structures
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 00ab6b7096325b5e2ec896410bcf829d97d1fee0
+          test "$(git -C upstream rev-parse HEAD)" = 4751527b2d54a3ebe473dfd08d64fc27662d5be8
+          python -u - <<'PY'
+          import os, sys, subprocess, difflib, resource
+          from pathlib import Path
+          resource.setrlimit(resource.RLIMIT_AS,(1024**3,1024**3))
+          resource.setrlimit(resource.RLIMIT_FSIZE,(128*1024**2,128*1024**2))
+          root=Path.cwd()
+          cases=['1FTJ-Chain-A','1HPX','3SGB','4DFR','conf-alt-AB','conf-model-mutant']
+          controlled=r'''
+          import sys,logging
+          logging.getLogger('propka.coupled_groups').setLevel(logging.INFO)
+          from propka.conformation_container import ConformationContainer
+          from propka.run import main
+          original=ConformationContainer.get_coupled_systems
+          def stable(self,*args,**kwargs):
+              systems=[sorted(group,key=lambda g:g.label) for group in original(self,*args,**kwargs)]
+              yield from sorted(systems,key=lambda row:[g.label for g in row])
+          ConformationContainer.get_coupled_systems=stable
+          main()
+          '''
+          for case in cases:
+              for mode in ('default','details','fixed order'):
+                  runs=[]
+                  for index,source in enumerate([root/'upstream',root]):
+                      out=root/('report-run-%d'%index)/case/mode
+                      out.mkdir(parents=True)
+                      args=['-c',controlled] if mode=='fixed order' else ['-m','propka']
+                      if mode!='default':args+=['-d']
+                      args.append(str(root/'tests/pdb'/(case+'.pdb')))
+                      with (out/'log').open('wb') as stdout:
+                          cp=subprocess.run([sys.executable,*args],cwd=out,env={**os.environ,'PYTHONPATH':str(source),'PYTHONHASHSEED':'0'},stdout=stdout,stderr=subprocess.PIPE,timeout=40)
+                      cp.stdout=(out/'log').read_bytes()
+                      if cp.returncode:
+                          print('FAIL',case,mode,cp.returncode,cp.stderr[-460:],flush=True)
+                          sys.exit(1)
+                      files={f.name:f.read_bytes() for f in out.glob('*.pka')}
+                      assert len(files)==1
+                      runs.append([files,cp.stdout,cp.stderr])
+                  equal=[a==b for a,b in zip(*runs)]
+                  nums=[r[1].count(b'Swapping the following interactions:') for r in runs]
+                  print('CLI',case,mode,'pka/out/err',equal,'swap sections',nums,'bytes',[len(r[1])for r in runs],flush=True)
+                  if not all(equal):
+                      for ix in range(3):
+                          if not equal[ix]:
+                              print('DIFF',ix,[q[:170]for q in difflib.unified_diff(*(str(x[ix]).split('\\n')for x in runs),n=0)][:6])
+                  if mode!='details':assert all(equal)
+                  assert nums[0]==nums[1] and (mode!='default' or nums[0]==0)
+          PY
+          git diff --exit-code HEAD -- propka tests/test_coupled_groups.py
+  installed:
+    if: github.repository == 'star-explosion/propka'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        python: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        include:
+          - os: ubuntu-latest
+            python: '3.11'
+          - os: ubuntu-latest
+            python: '3.13'
+    env:
+      SETUPTOOLS_SCM_PRETEND_VERSION_FOR_PROPKA: 3.0.0.dev0
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 00ab6b7096325b5e2ec896410bcf829d97d1fee0
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify exact source trees and test dependencies
+        id: deps
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 00ab6b7096325b5e2ec896410bcf829d97d1fee0
+          test "$(git rev-parse HEAD^)" = ade582712f882ddcb5692327e830562012d375a6
+          test "$(git rev-parse HEAD^^)" = 4751527b2d54a3ebe473dfd08d64fc27662d5be8
+          git diff --check HEAD^^ HEAD
+          git diff --stat HEAD^^ HEAD
+          git worktree add --detach ../parent HEAD^^
+          python -VV
+          python -m pip install --upgrade pip
+          python -m pip install coverage pytest flake8 gemmi numpy
+          python -m pip list
+      - name: Check lint and coverage with the original and candidate sources
+        run: |
+          set -euo pipefail
+          for folder in ../parent .; do
+            (cd "$folder"
+              python -c "from propka import coupled_groups as cg;from pathlib import Path;print(cg.__file__);assert Path(cg.__file__).resolve()==Path('propka/coupled_groups.py').resolve()"
+              python -m flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+              python -m coverage run -m pytest -q --tb=short
+              python -m coverage report -m
+            )
+          done
+      - name: Compare installed entry points, pKa output, line endings and final state
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cat > ../reports.py <<'PY'
+          import filecmp, json, os, subprocess, sys, venv
+          from pathlib import Path
+          
+          root=Path.cwd()
+          windows=sys.platform=='win32'
+          assert windows==(os.environ['RUNNER_OS']=='Windows')
+          os.environ.pop('PYTHONPATH', None)
+          scratch=root.parent/'cli-checks'
+          scratch.mkdir()
+          report_code=r"""
+          from pathlib import Path
+          import logging, sys, json
+          from propka import coupled_groups as cg
+          from propka.run import main, single
+          from propka.conformation_container import ConformationContainer
+          level,fixture,mode=sys.argv[1:]
+          log=cg._LOGGER
+          log.setLevel(int(level))
+          if mode=='ordered':
+              get=ConformationContainer.get_coupled_systems
+              def stable(self,*a,**kw):
+                  systems=[sorted(group,key=lambda g:g.label) for group in get(self,*a,**kw)]
+                  yield from sorted(systems,key=lambda row:[g.label for g in row])
+              ConformationContainer.get_coupled_systems=stable
+              sys.argv=['propka3','-d',fixture]
+              main()
+              assert len(list(Path('.').glob('*.pka')))==1
+          else:
+              m=single(fixture,write_pka=False)
+              conf=m.conformations[m.conformation_names[0]]
+              groups=conf.get_titratable_groups()
+              assert len(groups)>=5
+              log.propagate=False
+              handler=logging.StreamHandler(sys.stdout)
+              log.addHandler(handler)
+              sizes=[]
+              def measure(record):
+                  sizes.append(len(record.getMessage()))
+                  return True
+              handler.addFilter(measure)
+              r=cg.NonCovalentlyCoupledGroups()
+              r.parameters=conf.parameters
+              r.print_system(conf,groups[:5])
+              state=[(g.label,g.pka_value.hex(),g.get_determinant_string())for g in groups]
+              Path('state.json').write_text(json.dumps(state))
+              Path('sizes.json').write_text(json.dumps(sizes))
+          """
+          sets=[]
+          for j,src in enumerate((root.parent/'parent',root)):
+              d=scratch/str(j)
+              d.mkdir()
+              venv.EnvBuilder(system_site_packages=True,with_pip=False).create(d/'env')
+              tools=d/'env'/('Scripts' if windows else 'bin')
+              py=tools/('python.exe' if windows else 'python')
+              cmd=tools/('propka3.exe' if windows else 'propka3')
+              subprocess.run([sys.executable,'-m','pip','--python',str(py),'install','--no-deps',str(src)],cwd=d,check=True)
+              assert cmd.is_file() and py.is_file()
+              probe="import sys,propka;import propka.coupled_groups as cg;from pathlib import Path;print('PACKAGE',propka.__version__,cg.__file__);assert propka.__version__=='3.0.0.dev0';assert Path(cg.__file__).is_relative_to(sys.prefix);assert Path(cg.__file__).read_text()==Path(sys.argv[1]).read_text()"
+              subprocess.run([str(py),'-c',probe,str(src/'propka/coupled_groups.py')],cwd=d,check=True)
+              runs={}
+              for name,mode,level in [
+                      ('1FTJ-Chain-A','cli',0),('1FTJ-Chain-A','details',0),
+                      ('1HPX','details',0),('4DFR','details',0),
+                      ('1FTJ-Chain-A','ordered',20),('1FTJ-Chain-A','ordered',30),
+                      ('4DFR','five',20),('4DFR','five',30)]:
+                  key=name+'-'+mode+str(level)
+                  wd=d/key
+                  wd.mkdir()
+                  fixture=str(root/'tests/pdb'/(name+'.pdb'))
+                  if not level: argv=[str(cmd)]+(['-d']if mode=='details'else[])+[fixture]
+                  else: argv=[str(py),'-c',report_code,str(level),fixture,mode]
+                  with (wd/'out').open('wb')as out,(wd/'err').open('wb')as err:
+                      rc=subprocess.run(argv,cwd=wd,stdout=out,stderr=err,timeout=80,env={**os.environ,'PYTHONHASHSEED':'0'}).returncode
+                  if rc:
+                      print('STDERR',key,(wd/'err').read_bytes()[-1100:])
+                      raise RuntimeError(key,rc)
+                  text=(wd/'out').read_bytes()
+                  count=text.count(b'Swapping the following interactions:')
+                  crlf=text.count(b'\r\n')
+                  lf=text.count(b'\n')
+                  sizes=json.loads((wd/'sizes.json').read_text())if mode=='five'else []
+                  print('RESULT',j,key,len(text),count,'lines',lf,'crlf',crlf,'records',len(sizes),'largest',max(sizes,default=0),flush=True)
+                  if mode=='five':
+                      assert (wd/'state.json').is_file()
+                      assert count==(1023 if level==20 else 0)
+                      if level==20:
+                          assert lf>500 and (crlf==lf if windows else crlf==0)
+                          if j==1:assert len(sizes)>3 and max(sizes)<100000
+                          else:assert len(sizes)==3 and max(sizes)>1000000
+                  else:
+                      assert len(list(wd.glob('*.pka')))==1
+                      assert count==(7 if level==20 else 0)
+                  runs[key]=wd
+              sets.append(runs)
+          assert list(sets[0])==list(sets[1])
+          for k,v in sets[0].items():
+              other=sets[1][k]
+              files=lambda p:sorted(x.name for x in p.iterdir() if x.is_file() and x.name!='sizes.json')
+              assert files(v)==files(other)
+              flags={t:filecmp.cmp(v/t,other/t,shallow=False) for t in files(v)}
+              print('SAME',k,flags)
+              assert all(flags.values()),(k,flags)
+          print('COMPARED',len(sets[0]),sys.platform,sys.version_info[:2])
+          PY
+          python -u ../reports.py
+          git diff --exit-code HEAD -- propka tests
+  compare:
+    if: github.repository == 'star-explosion/propka'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 00ab6b7096325b5e2ec896410bcf829d97d1fee0
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Verify candidate and upstream revisions
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 00ab6b7096325b5e2ec896410bcf829d97d1fee0
+          test "$(git rev-parse HEAD^)" = ade582712f882ddcb5692327e830562012d375a6
+          test "$(git rev-parse HEAD^^)" = 4751527b2d54a3ebe473dfd08d64fc27662d5be8
+          git diff --check HEAD^^ HEAD
+          git diff --stat HEAD^^ HEAD
+          git worktree add --detach upstream HEAD^^
+          python -m pip install gemmi==0.7.5 numpy==2.6.0
+      - name: Replay include-first subsets and track determinant identities
+        run: |
+          set -euo pipefail
+          cat > replay.cc <<'CPP'
+          #include <algorithm>
+          #include <cassert>
+          #include <iostream>
+          #include <vector>
+          using namespace std;
+
+          // A bucket holds the ordered determinant IDs for one (term, owner).
+          struct Bucket {
+              vector<int> ids;
+              int count[8] = {};
+          };
+          int n, m, a[28], b[28], chosen[28];
+          Bucket terms[2][8];
+          vector<int> label, left_moved, right_moved;
+          long long subsets, visits, moved, hits[28];
+
+          void take(Bucket &src, int target, vector<int> &out) {
+              out.clear();
+              if (!src.count[target]) return;
+              size_t keep = 0;
+              for (int id : src.ids) {
+                  if (label[id] == target) out.push_back(id);
+                  else src.ids[keep++] = id;
+              }
+              assert(out.size() == size_t(src.count[target]));
+              src.ids.resize(keep);
+              src.count[target] = 0;
+          }
+          void append(Bucket &dst, int origin, const vector<int> &items) {
+              for (int id : items) {
+                  label[id] = origin;
+                  dst.ids.push_back(id);
+                  ++dst.count[origin];
+                  ++moved;
+              }
+          }
+          void visit(int k, int len) {
+              if (k < m) {
+                  chosen[len] = k;
+                  visit(k+1, len+1);
+                  visit(k+1, len);
+                  return;
+              }
+              if (len == 0) return;
+              ++subsets;
+              if (m <= 10) {
+                  for (int p=0;p<len;p++) cout << chosen[p] << " ";
+                  cout << "\n";
+              }
+              for (int p=0;p<len;p++) {
+                  int q=chosen[p], i=a[q], j=b[q];
+                  ++visits;
+                  ++hits[q];
+                  for (auto &term : terms) {
+                      auto &x=term[i], &y=term[j];
+                      if (!x.count[j] && !y.count[i]) continue;
+                      take(x, j, left_moved);
+                      take(y, i, right_moved);
+                      append(y, i, left_moved);
+                      append(x, j, right_moved);
+                  }
+              }
+          }
+          int main() {
+              cin >> n >> m;
+              assert(n>=2 && n<=8 && m==n*(n-1)/2);
+              for(int k=0;k<m;k++) {
+                  cin>>a[k]>>b[k];
+                  assert(a[k]>=0 && a[k]<b[k] && b[k]<n);
+              }
+              for(auto &term:terms) for(int g=0;g<n;g++) {
+                  int size;
+                  cin>>size;
+                  assert(size>=0);
+                  auto &x=term[g];
+                  for(int j=0;j<size;j++) {
+                      int l;
+                      cin>>l;
+                      assert(l>=0);
+                      x.ids.push_back(label.size());
+                      label.push_back(l);
+                      if (l<n) ++x.count[l];
+                  }
+              }
+              assert(cin.good());
+              visit(0,0);
+              cout<<subsets<<" "<<visits<<" "<<moved<<"\n";
+              for(int i=0;i<m;i++) cout<<hits[i]<<" ";
+              cout<<"\n";
+              for(auto &term:terms) for(int g=0;g<n;g++) {
+                  auto &row=term[g].ids;
+                  cout<<row.size();
+                  for(int id:row) cout<<" "<<id<<" "<<label[id];
+                  cout<<"\n";
+              }
+          }
+          CPP
+          g++ -Wall -Wextra -O3 -std=c++17 replay.cc -o replay
+          cat > verify.py <<'PY'
+          import json, logging, sys, subprocess, resource
+          from pathlib import Path
+          from unittest.mock import patch
+          mode, base, pdb, exe = sys.argv[1:]
+          resource.setrlimit(resource.RLIMIT_AS, (512*1024**2,)*2)
+          sys.path.insert(0, base)
+          import propka.coupled_groups as cg
+          from propka import lib
+          from propka.run import main
+          assert Path(cg.__file__).resolve() == Path(base)/'propka/coupled_groups.py'
+          report = cg.NonCovalentlyCoupledGroups.print_system
+          generate = lib.generate_combinations
+          terms = ('coulomb', 'sidechain', 'backbone')
+          results = {}
+
+          def verify(self, con, groups):
+              assert not cg._LOGGER.isEnabledFor(logging.INFO)
+              groups = sorted(groups, key=lambda g:g.label)
+              labels = [g.label for g in groups]
+              n = len(groups)
+              assert n in (4,8) and len(set(labels))==n and n not in results
+              objects = [d for term in terms for g in groups for d in g.determinants[term]]
+              ordinal = {id(d):i for i,d in enumerate(objects)}
+              assert len(ordinal)==len(objects)
+              def state():
+                  rows = []
+                  for g in groups:
+                      ds = [[(ordinal[id(d)], d.label, float(d.value).hex(), d.group.label)
+                             for d in g.determinants[term]] for term in terms]
+                      rows.append((g.label, float(g.pka_value).hex(), ds))
+                  return rows
+              start = state()
+              expected = {}
+              def replay(pairs):
+                  m = len(pairs)
+                  assert m == n*(n-1)//2
+                  codes = list(labels)
+                  args = [n,m]
+                  for a,b in pairs:
+                      args.extend((labels.index(a.label), labels.index(b.label)))
+                  items = []
+                  for term in terms[:2]:
+                      for g in groups:
+                          row = g.determinants[term]
+                          args.append(len(row))
+                          for d in row:
+                              items.append(d)
+                              if d.label not in codes: codes.append(d.label)
+                              args.append(codes.index(d.label))
+                  out = subprocess.check_output([exe], text=True, timeout=450,
+                                                input=' '.join(map(str,args))+'\n')
+                  rows = iter(list(map(int,line.split())) for line in out.splitlines())
+                  if n == 4:
+                      trace = generate(list(range(m)))
+                      assert [next(rows) for _ in trace] == trace
+                  count, visits, moved = next(rows)
+                  assert count == 2**m-1 and visits == m*2**(m-1)
+                  assert next(rows) == [2**(m-1)]*m and moved>0
+                  print('REPLAY',n,'pairs',m,'subsets',count,'pair visits',visits,'determinant moves',moved)
+                  used = []
+                  for term in terms[:2]:
+                      for i,g in enumerate(groups):
+                          size,*line = next(rows)
+                          assert len(line)==2*size
+                          used.extend(line[::2])
+                          expected[term,i] = [(items[j], codes[l]) for j,l in zip(line[::2],line[1::2])]
+                  assert sorted(used)==list(range(len(items))) and not list(rows)
+                  if n == 4:
+                      return generate(pairs)
+                  # For 8 groups substitute the exhaustively replayed lists for the
+                  # original materialized subsets and unused report text. Intermediate
+                  # pKas do not control which determinants the next swap transfers.
+                  for (term,i), dest in expected.items():
+                      groups[i].determinants[term][:]=[d for d,_ in dest]
+                      for d,l in dest: d.label = l
+                  for g in groups: g.calculate_total_pka()
+                  return []
+
+              if mode == 'oracle':
+                  with patch.object(lib, 'generate_combinations', replay):
+                      report(self, con, groups)
+                  assert len(expected)==2*n
+                  for (term,i), dest in expected.items():
+                      assert [(id(d),d.label) for d in groups[i].determinants[term]] == [(id(d),l) for d,l in dest]
+                  if n==4: print('CONTROL: original Python subsets, order and transfers match native replay')
+              else:
+                  report(self, con, groups)
+              final = state()
+              for g in groups:
+                  value = g.model_pka + g.energy_volume + g.energy_local
+                  for field in ('sidechain','backbone','coulomb'):
+                      for d in g.determinants[field]:
+                          value += d.value
+                  assert float(g.pka_value).hex() == float(99.99 if g.atom.cysteine_bridge else value).hex()
+              results[n] = (start,final)
+              print('SYSTEM',mode,n,'determinants',len(objects),'pKa',[r[1] for r in final])
+
+          cg.NonCovalentlyCoupledGroups.print_system = verify
+          sys.argv=['propka',pdb,'-d']
+          main()
+          assert sorted(results)==[4,8]
+          Path('states.json').write_text(json.dumps(results,sort_keys=True))
+          PY
+          python - <<'PY'
+          from pathlib import Path
+          from urllib.request import urlopen
+          name='AF-O43463-F1-model_v6.pdb'
+          with urlopen('https://alphafold.ebi.ac.uk/files/'+name, timeout=30) as f:
+              buf=f.read(300000)
+              print('SOURCE',f.url,f.headers.get('Last-Modified'),len(buf),buf.count(b'\nATOM  '))
+          assert len(buf)==278882 and buf.count(b'\nATOM  ')==3362 and b'O43463'in buf
+          Path(name).write_bytes(buf)
+          PY
+          root="$PWD"
+          mkdir candidate oracle
+          for mode in candidate oracle; do
+            base="$root"
+            if [[ "$mode" == oracle ]]; then base="$root/upstream"; fi
+            (cd "$mode" && python -u "$root/verify.py" "$mode" "$base" "$root/AF-O43463-F1-model_v6.pdb" "$root/replay")
+          done
+          cmp candidate/states.json oracle/states.json
+          echo 'MATCH both initial and final states (ordered IDs, labels, targets, hex values and pKa)'
+          ls -l candidate oracle
+          test "$(find candidate -name '*.pka' | wc -l)" = 1
+          test "$(find oracle -name '*.pka' | wc -l)" = 1
+          for path in candidate/*.pka; do
+            test -s "$path"
+            cmp "$path" "oracle/$(basename "$path")"
+          done
+          echo 'MATCH candidate and replay-assisted upstream -d file with controlled group order'
