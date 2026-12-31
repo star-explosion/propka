@@ -1,0 +1,159 @@
+name: Bounded check of the input named in PROPKA issue 195
+on:
+  push:
+    branches: ['verify/propka-details-input-7b42157']
+permissions:
+  contents: read
+jobs:
+  issue:
+    if: github.repository == 'star-explosion/propka'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: f4ca6749e2ed384abb0eac309dc95425f3f69e50
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check revisions and prepare dependencies
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = f4ca6749e2ed384abb0eac309dc95425f3f69e50
+          test "$(git rev-parse HEAD^)" = 7b42157976b375cf7ab3790f3abfe1e2a92df3f7
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          python -VV
+          lscpu | grep 'Model name'
+          python -m pip install gemmi==0.7.5 numpy==2.6.0
+          python -m pip list
+          git worktree add --detach upstream HEAD^
+      - name: Check the exact model version and cap each process at 256 MiB of address space
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import os
+          import sys
+          import json
+          import itertools
+          import subprocess
+          from pathlib import Path
+          import urllib.request
+          import urllib.error
+          import time
+          import resource
+          from urllib.parse import urlparse
+
+          root=Path.cwd()
+          limit=256
+          print('LIMIT',limit,'MiB RLIMIT_AS per subprocess, report peak RSS separately')
+          # Use the exact v4 name first. A later file does not count as the one named in #195.
+          def fetch(version):
+              name=f'AF-O43463-F1-model_v{version}.pdb'
+              for origin in ['https://alphafold.ebi.ac.uk/files/', 'https://storage.googleapis.com/public-datasets-deepmind-alphafold/structures/']:
+                  url=origin+name
+                  try:
+                      with urllib.request.urlopen(url,timeout=23) as f:
+                          buf=f.read(3_000_001)
+                          final=urlparse(f.url)
+                          print('FETCH',url,f.status,final.hostname,final.path,len(buf),f.headers.get('Last-Modified'),flush=True)
+                  except (OSError,urllib.error.URLError) as e:
+                      print('SOURCE unavailable',url,str(e)[:110],flush=True)
+                      continue
+                  if not final.path.endswith('/'+name) or len(buf)>3_000_000 or b'O43463'not in buf or buf.count(b'\nATOM  ')<1000:
+                      print('REJECT name, size or model ID mismatch',flush=True)
+                      continue
+                  pdb=root/name
+                  pdb.write_bytes(buf)
+                  print('INPUT',name,'bytes',len(buf),'atom records',buf.count(b'\nATOM  '),flush=True)
+                  return pdb
+              return None
+          pdb=fetch(4)
+          if pdb is None:
+              print('NO_V4 checking v6 independently',flush=True)
+              pdb=fetch(6)
+          if pdb is None:
+              sys.exit('No matching public PDB version retrieved')
+
+          child=r"""
+          import sys,resource,os,time,json,signal,traceback
+          from pathlib import Path
+          base,path,mode,limit,seconds=sys.argv[1:]
+          limit=int(limit)*1024**2
+          resource.setrlimit(resource.RLIMIT_AS,(limit,limit))
+          resource.setrlimit(resource.RLIMIT_FSIZE,(24*1024**2,24*1024**2))
+          def alarm(sig, frame):
+              raise TimeoutError('wall clock bound')
+          signal.signal(signal.SIGALRM,alarm)
+          signal.alarm(int(seconds))
+          t=time.perf_counter()
+          from propka import coupled_groups as cg
+          from propka.run import main
+          assert Path(cg.__file__).resolve()==Path(base)/'propka/coupled_groups.py'
+          sizes=[]
+          if mode=='inventory':
+              def observe(self,con,system):
+                  sizes.append(len(system))
+              cg.NonCovalentlyCoupledGroups.print_system=observe
+          sys.argv=['propka',path]+([] if mode=='normal'else['-d'])
+          status='complete'
+          trace=[]
+          try:
+              main()
+          except (MemoryError,TimeoutError) as exc:
+              status=type(exc).__name__
+              trace=[(Path(f.filename).name,f.lineno,f.name) for f in traceback.extract_tb(exc.__traceback__)][-8:]
+          signal.alarm(0)
+          elapsed=time.perf_counter()-t
+          peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          Path('row.json').write_text(json.dumps(dict(status=status,path=trace,seconds=round(elapsed,3),peakKiB=peak,sizes=sorted(sizes))))
+          """
+
+          def run(mode,sec):
+              rows=[]
+              for index,source in enumerate([root/'upstream',root]):
+                  out=root/(mode+str(index))
+                  out.mkdir()
+                  cmd=[sys.executable,'-c',child,str(source),str(pdb),mode,str(limit),str(sec)]
+                  env={**os.environ,'PYTHONPATH':str(source),'PYTHONHASHSEED':'0','OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'}
+                  with (out/'stdout').open('wb') as stdout, (out/'stderr').open('wb') as stderr:
+                      proc=subprocess.run(cmd,cwd=out,env=env,timeout=sec+12,stdout=stdout,stderr=stderr)
+                  if proc.returncode:
+                      print('ERROR',mode,index,proc.returncode,(out/'stderr').read_bytes()[-450:],flush=True)
+                      sys.exit(1)
+                  v=json.loads((out/'row.json').read_text())
+                  print('ROW',mode,index,json.dumps(v),flush=True)
+                  rows.append(v)
+              if mode=='normal':
+                  assert all(r['status']=='complete' for r in rows)
+                  for key in [pdb.stem+'.pka','stdout','stderr']:
+                      assert (root/'normal0'/key).read_bytes()==(root/'normal1'/key).read_bytes()
+                  print('BASELINE both normal CLI runs complete, output files and standard streams match',flush=True)
+              if mode=='inventory':
+                  assert all(r['status']=='complete' for r in rows) and rows[0]['sizes']==rows[1]['sizes']
+                  for n in sorted(set(rows[0]['sizes'])):
+                      pairs=n*(n-1)//2
+                      print('SYSTEM',n,'groups',rows[0]['sizes'].count(n),'systems',pairs,'pairs',((1<<pairs)-1 if pairs<64 else 'over 2^63'),'sections per system',flush=True)
+              return rows
+          run('normal',20)
+          inv=run('inventory',20)
+          sizes=inv[0]['sizes']
+          details=run('details',100 if max(sizes,default=0)<=7 else 24)
+          if details[0]['status']=='MemoryError':
+              assert any(f[0] in ('lib.py','coupled_groups.py') for f in details[0]['path'])
+          assert details[1]['status']!='MemoryError'
+          for i,r in enumerate(details):
+              if r['status']=='complete':
+                  assert (root/('details'+str(i))/(pdb.stem+'_alt_state.pka')).is_file()
+          if all(r['status']=='complete'for r in details):
+              print('BOTH_COMPLETE alt pka equal',(root/'details0'/(pdb.stem+'_alt_state.pka')).read_bytes()==(root/'details1'/(pdb.stem+'_alt_state.pka')).read_bytes(),flush=True)
+          print('LIMITED_RESULT',pdb.name,'before',details[0]['status'],'after',details[1]['status'],flush=True)
+          PY
+          git diff --exit-code HEAD -- propka tests
